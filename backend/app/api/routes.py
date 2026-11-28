@@ -6,14 +6,14 @@ from pydantic import ValidationError
 from starlette.datastructures import UploadFile
 
 from app.schemas.analysis import (
-    MessageAnalysisResponse,
     MessageAnalyzeRequest,
+    MessageScanResponse,
     UrlAnalysisResponse,
     UrlAnalyzeRequest,
 )
+from app.services.export_message_scan_result import build_scan_payload
 from app.services.message_scanner import (
     MessageValidationError,
-    scan_message,
     validate_txt_upload,
 )
 from app.services.url_analyzer import UrlValidationError, analyze_url
@@ -58,17 +58,18 @@ def _validation_http_error(loc: list[str], msg: str) -> HTTPException:
 
 @router.post(
     "/analyze/message",
-    response_model=MessageAnalysisResponse,
+    response_model=MessageScanResponse,
     summary="Analyze pasted message text or a .txt upload",
     description=(
         "Accepts either JSON (`{\"text\": \"...\"}`) or multipart/form-data with a "
         "plain-text `.txt` upload (<= 1 MB) or `text` field. Runs offline TF-IDF + "
         "Logistic Regression inference, extracts rule-based indicators, inspects "
-        "embedded URLs statically, and returns a deterministic risk assessment."
+        "embedded URLs statically, generates a Gemini narrative (with deterministic "
+        "fallback), and returns a frontend-compatible risk assessment."
     ),
 )
-async def analyze_message_endpoint(request: Request) -> MessageAnalysisResponse:
-    """Validate and statically analyze submitted message text or a .txt upload."""
+async def analyze_message_endpoint(request: Request) -> MessageScanResponse:
+    """Validate and analyze submitted message text or a .txt upload."""
     content_type = request.headers.get("content-type", "").lower()
 
     try:
@@ -79,36 +80,33 @@ async def analyze_message_endpoint(request: Request) -> MessageAnalysisResponse:
 
             if isinstance(uploaded_file, UploadFile):
                 raw_bytes = await uploaded_file.read()
-                decoded_text = validate_txt_upload(
+                raw_text = validate_txt_upload(
                     filename=uploaded_file.filename,
                     content=raw_bytes,
                     content_type=uploaded_file.content_type,
                 )
-                return scan_message(
-                    decoded_text,
-                    input_source="txt_upload",
-                    filename=uploaded_file.filename,
-                )
-
-            if isinstance(form_text, str):
+            elif isinstance(form_text, str):
                 validated = MessageAnalyzeRequest(text=form_text)
-                return scan_message(validated.text, input_source="text")
+                raw_text = validated.text
+            else:
+                raise _validation_http_error(
+                    ["body"],
+                    "Provide either a 'file' (.txt upload) or 'text' form field.",
+                )
+        else:
+            try:
+                raw_body = await request.json()
+            except Exception as exc:
+                raise _validation_http_error(["body"], "Invalid JSON request body.") from exc
 
-            raise _validation_http_error(
-                ["body"],
-                "Provide either a 'file' (.txt upload) or 'text' form field.",
-            )
+            if not isinstance(raw_body, dict):
+                raise _validation_http_error(["body"], "JSON payload must be an object with a 'text' field.")
 
-        try:
-            raw_body = await request.json()
-        except Exception as exc:
-            raise _validation_http_error(["body"], "Invalid JSON request body.") from exc
+            validated = MessageAnalyzeRequest.model_validate(raw_body)
+            raw_text = validated.text
 
-        if not isinstance(raw_body, dict):
-            raise _validation_http_error(["body"], "JSON payload must be an object with a 'text' field.")
-
-        validated = MessageAnalyzeRequest.model_validate(raw_body)
-        return scan_message(validated.text, input_source="text")
+        payload = build_scan_payload(raw_text)
+        return MessageScanResponse(**payload)
 
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail=jsonable_encoder(exc.errors())) from exc
