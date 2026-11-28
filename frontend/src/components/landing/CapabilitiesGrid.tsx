@@ -79,9 +79,9 @@ const CAPABILITIES: CapabilityCardProps[] = [
     icon: <QrCode className="h-5 w-5" />,
     title: "QR Code Scanner",
     description:
-      "Upload a QR code image to decode its payload and analyse the destination URL — safely, without opening it on your device.",
-    badge: "Coming Soon",
-    available: false,
+      "Point your camera at a QR code to decode its payload and analyse the destination URL — safely, without opening it on your device.",
+    available: true,
+    href: "/scanner/qr",
   },
   {
     icon: <ImageUp className="h-5 w-5" />,
