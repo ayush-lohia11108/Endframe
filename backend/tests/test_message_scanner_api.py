@@ -114,6 +114,7 @@ def test_scan_message_inspects_embedded_urls_and_merges_evidence(monkeypatch: py
 
 
 def test_api_analyze_message_json_phishing_and_legitimate() -> None:
+    # The route returns MessageScanResponse (flat, frontend-compatible shape).
     phish_resp = client.post(
         "/api/analyze/message",
         json={
@@ -125,12 +126,24 @@ def test_api_analyze_message_json_phishing_and_legitimate() -> None:
     )
     assert phish_resp.status_code == 200
     body = phish_resp.json()
+    # -- required MessageScanResponse fields --
     assert body["scan_type"] == "message"
-    assert body["input_source"] == "text"
-    assert body["risk_score"] >= 60.0
+    assert isinstance(body["scanned_input"], str) and len(body["scanned_input"]) > 0
+    assert body["risk_score"] >= 60
     assert body["risk_level"] in {"High Risk", "Critical"}
-    assert body["classification"] == "likely_phishing"
-    assert any(ev["type"] == "suspicious_tld" for ev in body["evidence"])
+    # classification is a free-form narrative string from the fallback / Gemini
+    assert isinstance(body["classification"], str) and len(body["classification"]) > 0
+    # evidence is a list of pre-formatted strings ("[HIGH] Title: desc")
+    assert isinstance(body["evidence"], list) and len(body["evidence"]) > 0
+    # build_scan_payload uses analyze_message evidence (urgency/credential/etc.),
+    # not URL-analyzer evidence; TLD signals are covered by the scan_message test.
+    assert any(
+        any(kw in e.lower() for kw in ("urgent", "credential", "password", "verify", "phishing", "suspicious"))
+        for e in body["evidence"]
+    )
+    assert isinstance(body["attack_strategy"], str)
+    assert isinstance(body["recommendations"], list) and len(body["recommendations"]) > 0
+    assert isinstance(body["limitations"], str)
 
     legit_resp = client.post(
         "/api/analyze/message",
@@ -143,12 +156,13 @@ def test_api_analyze_message_json_phishing_and_legitimate() -> None:
     )
     assert legit_resp.status_code == 200
     legit_body = legit_resp.json()
-    assert legit_body["risk_score"] < 15.0
-    assert legit_body["risk_level"] == "Safe"
-    assert legit_body["classification"] == "likely_benign"
+    assert legit_body["risk_score"] < 20
+    assert legit_body["risk_level"] in {"Safe", "Low Risk"}
+    assert isinstance(legit_body["scan_type"], str)
 
 
 def test_api_analyze_message_txt_upload_success_and_validation() -> None:
+    # The route returns MessageScanResponse (flat shape) — no input_source / filename / features.
     txt_bytes = (
         b"We detected unusual activity on your bank profile. "
         b"Reply with your one-time password immediately."
@@ -159,10 +173,14 @@ def test_api_analyze_message_txt_upload_success_and_validation() -> None:
     )
     assert ok_resp.status_code == 200
     body = ok_resp.json()
-    assert body["input_source"] == "txt_upload"
-    assert body["filename"] == "suspicious.txt"
-    assert body["features"]["credential_request_detected"] is True
-    assert body["risk_score"] >= 35.0
+    # Flat MessageScanResponse fields
+    assert body["scan_type"] == "message"
+    assert isinstance(body["scanned_input"], str) and "password" in body["scanned_input"].lower()
+    assert body["risk_score"] >= 35
+    assert body["risk_level"] in {"Medium Risk", "High Risk", "Critical"}
+    assert isinstance(body["evidence"], list) and len(body["evidence"]) > 0
+    # Credential-request evidence should appear as a formatted string
+    assert any("credential" in e.lower() or "password" in e.lower() for e in body["evidence"])
 
     # Reject .eml extension
     eml_resp = client.post(

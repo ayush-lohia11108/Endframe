@@ -169,3 +169,21 @@ class MessageAnalysisResponse(BaseModel):
     recommendations: list[str]
     limitations: list[str]
 
+
+class MessageScanResponse(BaseModel):
+    """Frontend-compatible flat response from POST /api/analyze/message.
+
+    Matches the RawScanResponse interface consumed by src/services/mappers.ts
+    so the existing mapRawToScanReport() adapter works without change.
+    """
+
+    scan_type: Literal["message"] = "message"
+    scanned_input: str
+    risk_score: int = Field(..., ge=0, le=100)
+    risk_level: Literal["Safe", "Low Risk", "Medium Risk", "High Risk", "Critical"]
+    classification: str
+    evidence: list[str]
+    attack_strategy: str
+    recommendations: list[str]
+    limitations: str
+
