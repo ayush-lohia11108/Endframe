@@ -5,17 +5,18 @@ from __future__ import annotations
 import re
 import socket
 from pathlib import Path
+from typing import ClassVar
+
 import joblib
 import pytest
-from sklearn.dummy import DummyClassifier
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.pipeline import Pipeline
-
 from amessage_analyzer import (
     analyze_message,
     extract_message_features,
     reset_model_cache,
 )
+from sklearn.dummy import DummyClassifier
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.pipeline import Pipeline
 
 VALID_SEVERITIES = {"low", "medium", "high", "critical"}
 REQUIRED_EVIDENCE_KEYS = {"id", "type", "title", "description", "severity", "source"}
@@ -192,7 +193,7 @@ def test_empty_none_and_non_string_inputs(bad_input: object, model_artifact: Pat
 def test_rule_features_do_not_dictate_model_prediction(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Model output and rule features stay independent."""
     class _AlwaysLegitModel:
-        classes_ = ["legitimate", "phishing"]
+        classes_: ClassVar[list[str]] = ["legitimate", "phishing"]
 
         def predict_proba(self, texts: list[str]) -> list[list[float]]:
             return [[0.92, 0.08] for _ in texts]

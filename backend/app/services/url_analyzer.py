@@ -12,6 +12,7 @@ import ipaddress
 import math
 import os
 import re
+import unicodedata
 import urllib.parse
 import uuid
 from collections import Counter
@@ -19,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 import idna
+import tldextract
 
 from app.schemas.analysis import (
     MAX_URL_LENGTH,
@@ -83,6 +85,33 @@ _SCHEME_PREFIX_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$")
 _PORT_SUFFIX_RE = re.compile(r"^(\d{1,5})(?:[/?#].*)?$")
 _ASCII_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
+# Offline-only tldextract instance: never fetches remote Public Suffix List updates.
+_OFFLINE_TLD_EXTRACT = tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None)
+
+REDIRECT_PARAM_NAMES: frozenset[str] = frozenset(
+    {
+        "continue",
+        "dest",
+        "destination",
+        "forward",
+        "goto",
+        "next",
+        "redir",
+        "redirect",
+        "redirect_uri",
+        "redirect_url",
+        "return",
+        "return_to",
+        "returnto",
+        "target",
+        "url",
+    }
+)
+
+_CONFUSABLE_HOMOGRAPH_CHARS: frozenset[str] = frozenset(
+    "аеорсхіӏукмтнвԁɡո"  # Cyrillic / Armenian lookalikes for Latin characters
+)
+
 
 class UrlValidationError(ValueError):
     """Raised when a submitted URL fails static validation rules."""
@@ -99,7 +128,13 @@ class UrlAnalyzerConfig:
     min_entropy_hostname_length: int = 12
     high_url_entropy_threshold: float = 4.3
     min_entropy_url_length: int = 25
+    high_path_entropy_threshold: float = 4.0
+    min_entropy_path_length: int = 18
     high_subdomain_count_threshold: int = 3
+    excessive_url_length_threshold: int = 100
+    excessive_hostname_length_threshold: int = 50
+    excessive_query_param_threshold: int = 5
+    excessive_query_length_threshold: int = 120
 
 
 def load_url_analyzer_config() -> UrlAnalyzerConfig:
@@ -262,8 +297,7 @@ def _validate_and_normalize_hostname(
     candidate = raw_hostname.strip()
     if candidate.startswith(".") or ".." in candidate:
         raise UrlValidationError("Malformed hostname: empty domain label.")
-    if candidate.endswith("."):
-        candidate = candidate[:-1]
+    candidate = candidate.removesuffix(".")
     if not candidate:
         raise UrlValidationError("Malformed hostname: hostname cannot be empty.")
 
@@ -402,7 +436,7 @@ def validate_and_normalize_url(
 
 
 def extract_domain_structure(hostname: str, is_ip: bool) -> DomainStructure:
-    """Extract TLD, registered domain, and subdomain structure offline."""
+    """Extract TLD, registered domain, and subdomain structure offline via tldextract."""
     if is_ip:
         return DomainStructure(
             labels=[],
@@ -424,18 +458,27 @@ def extract_domain_structure(hostname: str, is_ip: bool) -> DomainStructure:
             effective_tld=None,
         )
 
-    tld = labels[-1]
-    two_label_suffix = ".".join(labels[-2:])
-    if len(labels) >= 3 and two_label_suffix in COMMON_MULTI_LEVEL_SUFFIXES:
-        effective_tld = two_label_suffix
-        domain_label = labels[-3]
-        registered_domain = ".".join(labels[-3:])
-        subdomains = labels[:-3]
+    ext = _OFFLINE_TLD_EXTRACT(hostname)
+    if ext.domain and ext.suffix:
+        effective_tld = ext.suffix
+        tld = ext.suffix.split(".")[-1]
+        domain_label = ext.domain
+        registered_domain = f"{ext.domain}.{ext.suffix}"
+        subdomains = ext.subdomain.split(".") if ext.subdomain else []
     else:
-        effective_tld = tld
-        domain_label = labels[-2]
-        registered_domain = two_label_suffix
-        subdomains = labels[:-2]
+        # Fallback for custom/unlisted TLDs not in the bundled Public Suffix List.
+        tld = labels[-1]
+        two_label_suffix = ".".join(labels[-2:])
+        if len(labels) >= 3 and two_label_suffix in COMMON_MULTI_LEVEL_SUFFIXES:
+            effective_tld = two_label_suffix
+            domain_label = labels[-3]
+            registered_domain = ".".join(labels[-3:])
+            subdomains = labels[:-3]
+        else:
+            effective_tld = tld
+            domain_label = labels[-2]
+            registered_domain = two_label_suffix
+            subdomains = labels[:-2]
 
     return DomainStructure(
         labels=labels,
@@ -445,6 +488,27 @@ def extract_domain_structure(hostname: str, is_ip: bool) -> DomainStructure:
         tld=tld,
         effective_tld=effective_tld,
     )
+
+
+def _detect_homograph_indicators(unicode_hostname: str) -> tuple[bool, list[str]]:
+    """Check for confusable homograph characters or mixed Unicode scripts in hostname."""
+    if not unicode_hostname or unicode_hostname.isascii():
+        return False, []
+
+    scripts: set[str] = set()
+    has_confusable = False
+    for ch in unicode_hostname:
+        if ch in (".", "-") or ch.isdigit():
+            continue
+        if ch in _CONFUSABLE_HOMOGRAPH_CHARS:
+            has_confusable = True
+        name = unicodedata.name(ch, "")
+        if name:
+            scripts.add(name.split(" ", 1)[0])
+
+    mixed_scripts = len(scripts) > 1
+    non_latin_confusable = has_confusable or ("CYRILLIC" in scripts) or ("GREEK" in scripts)
+    return (mixed_scripts or non_latin_confusable), sorted(scripts)
 
 
 class URLAnalyzer:
@@ -574,6 +638,22 @@ class URLAnalyzer:
                     source=ANALYZER_SOURCE,
                 )
             )
+            has_homograph, scripts = _detect_homograph_indicators(ctx.unicode_hostname)
+            if has_homograph:
+                items.append(
+                    EvidenceItem(
+                        id=_new_evidence_id(),
+                        type="homograph_characters",
+                        title="Confusable Homograph / Mixed-Script Characters",
+                        description=(
+                            f"The decoded Unicode hostname '{ctx.unicode_hostname}' contains "
+                            f"confusable or mixed-script characters ({', '.join(scripts) or 'non-Latin'}), "
+                            "which are commonly used to visually impersonate Latin brand domains."
+                        ),
+                        severity="high",
+                        source=ANALYZER_SOURCE,
+                    )
+                )
 
         if features.has_suspicious_tld and structure.tld:
             items.append(
@@ -600,7 +680,11 @@ class URLAnalyzer:
             features.url_length >= self.config.min_entropy_url_length
             and features.url_entropy >= self.config.high_url_entropy_threshold
         )
-        if high_host_entropy or high_url_entropy:
+        high_path_entropy = (
+            features.path_length >= self.config.min_entropy_path_length
+            and features.path_entropy >= self.config.high_path_entropy_threshold
+        )
+        if high_host_entropy or high_url_entropy or high_path_entropy:
             items.append(
                 EvidenceItem(
                     id=_new_evidence_id(),
@@ -608,7 +692,8 @@ class URLAnalyzer:
                     title="Elevated Character Entropy",
                     description=(
                         f"Observed Shannon entropy of {features.hostname_entropy} bits/char "
-                        f"for the hostname and {features.url_entropy} bits/char for the full URL. "
+                        f"for the hostname, {features.path_entropy} bits/char for the path, "
+                        f"and {features.url_entropy} bits/char for the full URL. "
                         "High randomness can appear in algorithmically generated domains or "
                         "obfuscated links, but is also common in CDNs, APIs, and tracking IDs; "
                         "entropy alone is not proof of phishing."
@@ -634,6 +719,70 @@ class URLAnalyzer:
                     source=ANALYZER_SOURCE,
                 )
             )
+
+        if (
+            features.url_length >= self.config.excessive_url_length_threshold
+            or features.hostname_length >= self.config.excessive_hostname_length_threshold
+        ):
+            items.append(
+                EvidenceItem(
+                    id=_new_evidence_id(),
+                    type="excessive_length",
+                    title="Excessive URL or Hostname Length",
+                    description=(
+                        f"The normalized URL length ({features.url_length} chars) or hostname "
+                        f"length ({features.hostname_length} chars) is unusually long, which "
+                        "is sometimes used to obscure the true destination domain in address bars."
+                    ),
+                    severity="low",
+                    source=ANALYZER_SOURCE,
+                )
+            )
+
+        if ctx.query:
+            query_pairs = urllib.parse.parse_qsl(ctx.query, keep_blank_values=True)
+            if (
+                len(query_pairs) >= self.config.excessive_query_param_threshold
+                or features.query_length >= self.config.excessive_query_length_threshold
+            ):
+                items.append(
+                    EvidenceItem(
+                        id=_new_evidence_id(),
+                        type="excessive_query_params",
+                        title="Excessive Query Parameters",
+                        description=(
+                            f"The URL carries {len(query_pairs)} query parameter(s) spanning "
+                            f"{features.query_length} characters, which can indicate tracking, "
+                            "obfuscation, or embedded redirect payloads."
+                        ),
+                        severity="low",
+                        source=ANALYZER_SOURCE,
+                    )
+                )
+
+            redirect_keys: list[str] = []
+            for key, val in query_pairs:
+                decoded_val = urllib.parse.unquote(val).strip().lower()
+                if key.lower() in REDIRECT_PARAM_NAMES and (
+                    decoded_val.startswith(("http://", "https://", "//"))
+                    or "://" in decoded_val
+                ):
+                    redirect_keys.append(key)
+            if redirect_keys:
+                items.append(
+                    EvidenceItem(
+                        id=_new_evidence_id(),
+                        type="redirect_query_param",
+                        title="Embedded Redirect URL Parameter",
+                        description=(
+                            f"Query parameter(s) ({', '.join(dict.fromkeys(redirect_keys))}) "
+                            "contain an embedded URL or protocol-relative redirect target, "
+                            "which can be abused in open-redirect phishing chains."
+                        ),
+                        severity="medium",
+                        source=ANALYZER_SOURCE,
+                    )
+                )
 
         if ctx.explicit_scheme and ctx.scheme == "http":
             items.append(
@@ -687,7 +836,7 @@ class URLAnalyzer:
         limitations = [
             "Risk scoring and final classification are disabled in this milestone (risk_score is null; risk_level and classification are inconclusive).",
             "Analysis is purely static and lexical; no DNS resolution, TLS inspection, WHOIS lookup, or outbound HTTP requests are performed.",
-            "Domain and subdomain extraction uses a built-in suffix subset rather than a live Public Suffix List.",
+            "Domain and subdomain extraction uses tldextract's offline Public Suffix List snapshot with zero network calls.",
         ]
         if not ctx.explicit_scheme:
             limitations.append(

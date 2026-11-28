@@ -17,10 +17,18 @@ from typing import Any, Literal
 
 import joblib
 
+from app.schemas.threat import EvidenceItem as ThreatEvidenceItem
+
 ANALYZER_SOURCE = "message_static_analyzer"
 MODEL_VERSION = "tfidf-logreg-v1"
 DEFAULT_MODEL_ARTIFACT_PATH = Path("models/artifacts/tfidf_logreg_v1.joblib")
 DEFAULT_EVAL_ARTIFACT_PATH = Path("models/artifacts/tfidf_logreg_v1_eval_split.joblib")
+MAX_TXT_FILE_BYTES = 1 * 1024 * 1024  # 1 MB
+REJECTED_FILE_EXTENSIONS = frozenset({".eml", ".pdf", ".msg", ".docx", ".doc", ".exe", ".zip"})
+
+
+class MessageFileValidationError(ValueError):
+    """Raised when an uploaded/submitted message file violates .txt constraints."""
 
 SeverityLevel = Literal["low", "medium", "high", "critical"]
 ModelLabel = Literal["phishing", "legitimate"]
@@ -346,3 +354,92 @@ def analyze_message(
         "evidence": _build_message_evidence(features),
         "model_version": model_version,
     }
+
+
+def validate_and_read_txt_bytes(
+    raw_bytes: bytes,
+    *,
+    filename: str | None = None,
+    max_bytes: int = MAX_TXT_FILE_BYTES,
+) -> str:
+    """Validate a plain-text .txt payload (<= 1 MB, no .eml/.pdf or binary bytes)."""
+    if filename is not None:
+        suffix = Path(filename).suffix.lower()
+        if suffix in REJECTED_FILE_EXTENSIONS or suffix != ".txt":
+            raise MessageFileValidationError(
+                f"Unsupported file extension '{suffix or '(none)'}'. Only plain-text '.txt' files are accepted."
+            )
+
+    if len(raw_bytes) > max_bytes:
+        raise MessageFileValidationError(
+            f"File exceeds maximum allowed size of {max_bytes} bytes (1 MB)."
+        )
+
+    if raw_bytes.lstrip().startswith(b"%PDF-"):
+        raise MessageFileValidationError("PDF content is not supported; provide a plain-text '.txt' file.")
+
+    if b"\x00" in raw_bytes:
+        raise MessageFileValidationError("Binary content detected; only plain-text UTF-8 '.txt' files are accepted.")
+
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise MessageFileValidationError(
+            "File is not valid UTF-8 plain text."
+        ) from exc
+
+    # Reject non-whitespace control characters common in binary formats.
+    for ch in text:
+        code = ord(ch)
+        if code < 32 and ch not in ("\n", "\r", "\t"):
+            raise MessageFileValidationError(
+                "File contains non-text control characters; only plain-text '.txt' files are accepted."
+            )
+
+    if not text.strip():
+        raise MessageFileValidationError("Submitted '.txt' file is empty.")
+
+    return text
+
+
+def analyze_message_file(
+    file_path: str | Path,
+    *,
+    artifact_path: str | Path | None = None,
+    max_bytes: int = MAX_TXT_FILE_BYTES,
+) -> dict[str, Any]:
+    """Validate a .txt file on disk (<= 1 MB) and run offline message analysis."""
+    path = Path(file_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Message file not found: '{path}'.")
+
+    suffix = path.suffix.lower()
+    if suffix in REJECTED_FILE_EXTENSIONS or suffix != ".txt":
+        raise MessageFileValidationError(
+            f"Unsupported file extension '{suffix or '(none)'}'. Only plain-text '.txt' files are accepted."
+        )
+
+    if path.stat().st_size > max_bytes:
+        raise MessageFileValidationError(
+            f"File exceeds maximum allowed size of {max_bytes} bytes (1 MB)."
+        )
+
+    raw_bytes = path.read_bytes()
+    text = validate_and_read_txt_bytes(raw_bytes, filename=path.name, max_bytes=max_bytes)
+    return analyze_message(text, artifact_path=artifact_path)
+
+
+def to_threat_evidence_items(raw_evidence: list[dict[str, Any]]) -> list[ThreatEvidenceItem]:
+    """Convert raw message evidence dicts to Pydantic `EvidenceItem` (`source='message'`)."""
+    severity_weights = {"info": 0.12, "low": 0.25, "medium": 0.48, "high": 0.72, "critical": 0.90}
+    return [
+        ThreatEvidenceItem(
+            id=str(item["id"]),
+            source="message",
+            category=str(item["type"]),
+            detail=str(item["description"]),
+            weight=severity_weights.get(str(item.get("severity", "low")), 0.25),
+            indicator_only=True,
+        )
+        for item in raw_evidence
+    ]

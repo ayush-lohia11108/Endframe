@@ -1,6 +1,7 @@
 """Pydantic request and response schemas for static URL analysis."""
 
 from typing import Literal
+
 from pydantic import BaseModel, Field, field_validator
 
 MAX_URL_LENGTH = 2048
