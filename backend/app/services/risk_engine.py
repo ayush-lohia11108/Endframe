@@ -41,6 +41,7 @@ class RiskAssessmentResult:
     severity: SeverityLevel
     confidence_score: float
     confidence_level: ConfidenceLevel
+    evidence_quality: ConfidenceLevel = "low"
     limitations: list[str] = field(default_factory=list)
 
 
@@ -73,7 +74,16 @@ def compute_risk_assessment(
     extra_limitations: Sequence[str] | None = None,
 ) -> RiskAssessmentResult:
     """Compute deterministic risk, severity, confidence, and limitations from evidence."""
-    normalized = [_normalize_item(ev) for ev in evidence]
+    raw_normalized = [_normalize_item(ev) for ev in evidence]
+
+    # Prevent double-counting: keep highest weight per unique (source, category) pair.
+    dedup_map: dict[tuple[str, str], float] = {}
+    for src, cat, w in raw_normalized:
+        key = (src, cat)
+        if key not in dedup_map or w > dedup_map[key]:
+            dedup_map[key] = w
+    normalized = [(src, cat, w) for (src, cat), w in dedup_map.items()]
+
     limitations: list[str] = [
         "Risk and confidence scores are computed deterministically from static and local indicators without LLM involvement."
     ]
@@ -186,10 +196,21 @@ def compute_risk_assessment(
         if note and note not in limitations:
             limitations.append(note)
 
+    distinct_non_ml = {s for s, _, _ in non_ml_items}
+    if len(distinct_non_ml) >= 3 or (
+        len(distinct_non_ml) >= 2 and any(w >= 0.7 for _, _, w in non_ml_items)
+    ):
+        evidence_quality: ConfidenceLevel = "high"
+    elif len(distinct_non_ml) >= 2 or (len(non_ml_items) >= 2 and not ml_only):
+        evidence_quality = "medium"
+    else:
+        evidence_quality = "low"
+
     return RiskAssessmentResult(
         risk_score=risk_score,
         severity=severity,
         confidence_score=conf_score,
         confidence_level=confidence_level,
+        evidence_quality=evidence_quality,
         limitations=limitations,
     )

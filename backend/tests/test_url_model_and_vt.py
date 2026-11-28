@@ -49,7 +49,7 @@ def test_train_url_model_compares_models_and_logs_metadata(tmp_path: Path) -> No
 
 
 def test_virustotal_missing_api_key(monkeypatch) -> None:
-    monkeypatch.delenv("VIRUSTOTAL_API_KEY", raising=False)
+    monkeypatch.setenv("VIRUSTOTAL_API_KEY", "")
     res = asyncio.run(check_url_reputation("https://example.com"))
     assert res.status == "unavailable"
     assert res.evidence == []

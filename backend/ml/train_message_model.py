@@ -10,11 +10,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import joblib
+import pandas as pd
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
@@ -25,13 +27,19 @@ from sklearn.metrics import (
     recall_score,
 )
 from sklearn.model_selection import train_test_split
-from sklearn.pipeline import Pipeline
+from sklearn.naive_bayes import ComplementNB
+from sklearn.pipeline import FeatureUnion, Pipeline
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.db.base import get_engine
 from app.db.models import ModelMetadata
+from ml.evaluation import compute_classification_metrics
+from ml.message_features import (
+    EXPLAINABLE_FEATURE_NAMES,
+    MessageExplainableFeatureExtractor,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -301,6 +309,215 @@ def train_message_model(
     )
 
 
+HYBRID_MODEL_NAME = "message_hybrid_classifier"
+HYBRID_MODEL_VERSION = "message-hybrid-v2"
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+PROCESSED_DATA_DIR = BACKEND_ROOT / "data" / "processed"
+HYBRID_ARTIFACT_PATH = BACKEND_ROOT / "models" / "artifacts" / "message_classifier_v2.joblib"
+MESSAGE_REPORT_PATH = BACKEND_ROOT / "models" / "reports" / "message_eval_report.json"
+MESSAGE_LABELS = ["ham", "spam", "phishing"]
+
+
+@dataclass(frozen=True)
+class MessagePipelineResult:
+    """Summary of full 3-class message pipeline training and evaluation."""
+
+    model_name: str
+    model_version: str
+    selected_algorithm: str
+    artifact_path: str
+    artifact_hash: str
+    training_samples: int
+    validation_samples: int
+    test_samples: int
+    accuracy: float
+    precision: float
+    recall: float
+    f1: float
+    false_positive_rate: float
+    confusion_matrix: list[list[int]]
+    validation_comparison: dict[str, dict[str, Any]]
+    test_metrics: dict[str, Any]
+    logged_to_db: bool
+
+
+def _build_message_feature_union() -> FeatureUnion:
+    """Combine word n-gram TF-IDF, char n-gram TF-IDF, and explainable features."""
+    return FeatureUnion(
+        transformer_list=[
+            (
+                "word_tfidf",
+                TfidfVectorizer(
+                    ngram_range=(1, 2),
+                    lowercase=True,
+                    max_features=10000,
+                    sublinear_tf=True,
+                ),
+            ),
+            (
+                "char_tfidf",
+                TfidfVectorizer(
+                    analyzer="char_wb",
+                    ngram_range=(3, 5),
+                    lowercase=True,
+                    max_features=15000,
+                    sublinear_tf=True,
+                ),
+            ),
+            ("explainable", MessageExplainableFeatureExtractor()),
+        ]
+    )
+
+
+def train_message_pipeline(
+    *,
+    processed_dir: Path = PROCESSED_DATA_DIR,
+    artifact_path: Path | str = HYBRID_ARTIFACT_PATH,
+    report_path: Path | str | None = MESSAGE_REPORT_PATH,
+    random_state: int = 42,
+    session: Session | None = None,
+    log_to_db: bool = True,
+) -> MessagePipelineResult:
+    """Train & compare Logistic Regression vs ComplementNB on cleaned SMS splits."""
+    tr = pd.read_parquet(processed_dir / "msg_train.parquet")
+    va = pd.read_parquet(processed_dir / "msg_val.parquet")
+    te = pd.read_parquet(processed_dir / "msg_test.parquet")
+
+    X_train = tr["text"].astype(str).tolist()
+    y_train = tr["label"].astype(str).tolist()
+    X_val = va["text"].astype(str).tolist()
+    y_val = va["label"].astype(str).tolist()
+    X_test = te["text"].astype(str).tolist()
+    y_test = te["label"].astype(str).tolist()
+
+    candidates = {
+        "logistic_regression": Pipeline(
+            steps=[
+                ("features", _build_message_feature_union()),
+                (
+                    "clf",
+                    LogisticRegression(
+                        max_iter=1000,
+                        class_weight="balanced",
+                        random_state=random_state,
+                    ),
+                ),
+            ]
+        ),
+        "complement_nb": Pipeline(
+            steps=[
+                ("features", _build_message_feature_union()),
+                ("clf", ComplementNB(alpha=0.5)),
+            ]
+        ),
+    }
+
+    val_comparison: dict[str, dict[str, Any]] = {}
+    for name, pipe in candidates.items():
+        pipe.fit(X_train, y_train)
+        y_val_pred = pipe.predict(X_val).tolist()
+        val_comparison[name] = compute_classification_metrics(
+            y_val, y_val_pred, labels=MESSAGE_LABELS, positive_label="phishing"
+        )
+
+    best_name = max(
+        val_comparison.keys(),
+        key=lambda k: (
+            val_comparison[k]["per_class"]["phishing"]["f1"],
+            val_comparison[k]["f1"],
+            -val_comparison[k]["false_positive_rate"],
+        ),
+    )
+    best_model = candidates[best_name]
+
+    y_test_pred = best_model.predict(X_test).tolist()
+    test_metrics = compute_classification_metrics(
+        y_test, y_test_pred, labels=MESSAGE_LABELS, positive_label="phishing"
+    )
+
+    out_path = Path(artifact_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(
+        {
+            "pipeline": best_model,
+            "model_name": HYBRID_MODEL_NAME,
+            "model_version": HYBRID_MODEL_VERSION,
+            "selected_algorithm": best_name,
+            "labels": MESSAGE_LABELS,
+            "explainable_features": list(EXPLAINABLE_FEATURE_NAMES),
+            "validation_comparison": val_comparison,
+            "test_metrics": test_metrics,
+            "trained_at": datetime.now(UTC).isoformat(),
+        },
+        out_path,
+    )
+    artifact_hash = _sha256_file(out_path)
+
+    if report_path is not None:
+        r_path = Path(report_path)
+        r_path.parent.mkdir(parents=True, exist_ok=True)
+        r_path.write_text(
+            json.dumps(
+                {
+                    "generated_at": datetime.now(UTC).isoformat(),
+                    "model_name": HYBRID_MODEL_NAME,
+                    "model_version": HYBRID_MODEL_VERSION,
+                    "selection_criterion": "validation_phishing_f1 (tie-break: validation_macro_f1, lowest phishing_fpr)",
+                    "selected_algorithm": best_name,
+                    "split_sizes": {
+                        "train": len(X_train),
+                        "val": len(X_val),
+                        "test": len(X_test),
+                    },
+                    "explainable_features": list(EXPLAINABLE_FEATURE_NAMES),
+                    "validation_comparison": val_comparison,
+                    "test_evaluation": test_metrics,
+                    "artifact_path": str(out_path),
+                    "artifact_hash": artifact_hash,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+    db_proxy = TrainingResult(
+        model_name=HYBRID_MODEL_NAME,
+        model_version=HYBRID_MODEL_VERSION,
+        artifact_path=str(out_path),
+        artifact_hash=artifact_hash,
+        training_samples=len(X_train),
+        test_samples=len(X_test),
+        accuracy=test_metrics["accuracy"],
+        precision=test_metrics["per_class"]["phishing"]["precision"],
+        recall=test_metrics["per_class"]["phishing"]["recall"],
+        f1=test_metrics["per_class"]["phishing"]["f1"],
+        false_positive_rate=test_metrics["false_positive_rate"],
+        confusion_matrix=test_metrics["confusion_matrix"],
+        logged_to_db=False,
+    )
+    logged = log_model_metadata(db_proxy, session=session) if log_to_db else False
+
+    return MessagePipelineResult(
+        model_name=HYBRID_MODEL_NAME,
+        model_version=HYBRID_MODEL_VERSION,
+        selected_algorithm=best_name,
+        artifact_path=str(out_path),
+        artifact_hash=artifact_hash,
+        training_samples=len(X_train),
+        validation_samples=len(X_val),
+        test_samples=len(X_test),
+        accuracy=test_metrics["accuracy"],
+        precision=test_metrics["precision"],
+        recall=test_metrics["recall"],
+        f1=test_metrics["f1"],
+        false_positive_rate=test_metrics["false_positive_rate"],
+        confusion_matrix=test_metrics["confusion_matrix"],
+        validation_comparison=val_comparison,
+        test_metrics=test_metrics,
+        logged_to_db=logged,
+    )
+
+
 if __name__ == "__main__":
-    summary = train_message_model()
-    print(json.dumps(summary.__dict__, indent=2))
+    summary = train_message_pipeline()
+    print(json.dumps(asdict(summary), indent=2))

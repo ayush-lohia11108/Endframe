@@ -29,7 +29,10 @@ for _candidate in (_backend_dir / ".env", _backend_dir.parent / ".env"):
 
 
 def _build_database_url() -> str:
-    """Build a ``mysql+pymysql://`` DSN from environment variables."""
+    """Return ``DATABASE_URL`` if set, otherwise build a ``mysql+pymysql://`` DSN."""
+    explicit_url = os.getenv("DATABASE_URL", "").strip()
+    if explicit_url:
+        return explicit_url
     host = os.getenv("MYSQL_HOST", "127.0.0.1").strip() or "127.0.0.1"
     port = os.getenv("MYSQL_PORT", "3306").strip() or "3306"
     user = os.getenv("MYSQL_USER", "root").strip() or "root"

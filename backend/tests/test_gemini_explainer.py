@@ -171,7 +171,7 @@ def test_hallucinated_evidence_id_triggers_deterministic_fallback(
 def test_invalid_json_and_api_outage_trigger_fallback_and_limitations(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "")
     no_key_res = generate_gemini_explanation(**_sample_inputs())
     assert no_key_res.generation_mode == "rule_fallback"
     assert any("GEMINI_API_KEY is missing" in lim for lim in no_key_res.limitations)

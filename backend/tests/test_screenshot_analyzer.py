@@ -34,7 +34,7 @@ def _make_sample_image_bytes(fmt: str = "PNG") -> bytes:
 
 
 def test_screenshot_endpoint_with_mocked_ocr(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "")
     monkeypatch.setattr(
         pytesseract,
         "image_to_string",
@@ -65,7 +65,7 @@ def test_screenshot_endpoint_with_mocked_ocr(monkeypatch: pytest.MonkeyPatch) ->
 def test_missing_tesseract_binary_degrades_gracefully_with_limitation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "")
 
     def _missing_tesseract(_img: object) -> str:
         raise pytesseract.TesseractNotFoundError()
@@ -88,7 +88,7 @@ def test_missing_tesseract_binary_degrades_gracefully_with_limitation(
 def test_perceptual_hash_similarity_against_curated_brand_assets(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "")
     monkeypatch.setattr(
         pytesseract,
         "image_to_string",

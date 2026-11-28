@@ -28,14 +28,16 @@ for _env in (_backend_dir / ".env", _backend_dir.parent / ".env"):
 # ---------------------------------------------------------------------------
 config = context.config
 
-# Override sqlalchemy.url from environment if available
-_host = os.getenv("MYSQL_HOST", "127.0.0.1").strip() or "127.0.0.1"
-_port = os.getenv("MYSQL_PORT", "3306").strip() or "3306"
-_user = os.getenv("MYSQL_USER", "root").strip() or "root"
-_password = os.getenv("MYSQL_PASSWORD", "")
-_database = os.getenv("MYSQL_DATABASE", "phishguard").strip() or "phishguard"
-_url = f"mysql+pymysql://{_user}:{_password}@{_host}:{_port}/{_database}?charset=utf8mb4"
-config.set_main_option("sqlalchemy.url", _url)
+# Override sqlalchemy.url from DATABASE_URL (or MYSQL_* fallback) in backend/.env
+_database_url = os.getenv("DATABASE_URL", "").strip()
+if not _database_url:
+    _host = os.getenv("MYSQL_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    _port = os.getenv("MYSQL_PORT", "3306").strip() or "3306"
+    _user = os.getenv("MYSQL_USER", "root").strip() or "root"
+    _password = os.getenv("MYSQL_PASSWORD", "")
+    _database = os.getenv("MYSQL_DATABASE", "phishguard").strip() or "phishguard"
+    _database_url = f"mysql+pymysql://{_user}:{_password}@{_host}:{_port}/{_database}?charset=utf8mb4"
+config.set_main_option("sqlalchemy.url", _database_url.replace("%", "%%"))
 
 # Python logging
 if config.config_file_name is not None:

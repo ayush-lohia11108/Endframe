@@ -8,6 +8,8 @@ from typing import Any
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.pool import StaticPool
 
 from app.main import app
 from app.services.attack_chain import correlate_attack_chain
@@ -15,17 +17,24 @@ from app.services.explainer import (
     REQUIRED_EXPLANATION_KEYS,
     generate_threat_explanation,
 )
-from app.services.scan_repository import get_scan_repository
+from app.services.scan_repository import ScanRepository
 
 client = TestClient(app)
 
 
 @pytest.fixture(autouse=True)
 def _clean_env_and_repo(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Ensure deterministic offline test isolation without requiring external APIs."""
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    monkeypatch.delenv("VIRUSTOTAL_API_KEY", raising=False)
-    get_scan_repository().reset_fallback()
+    """Ensure deterministic offline test isolation without touching live MySQL or APIs."""
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    monkeypatch.setenv("VIRUSTOTAL_API_KEY", "")
+    test_repo = ScanRepository(
+        engine=create_engine(
+            "sqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+    )
+    monkeypatch.setattr("app.api.routes.get_scan_repository", lambda: test_repo)
 
 
 def test_investigate_full_phishing_chain_and_get_incident() -> None:

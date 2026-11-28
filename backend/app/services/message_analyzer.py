@@ -20,8 +20,9 @@ import joblib
 from app.schemas.threat import EvidenceItem as ThreatEvidenceItem
 
 ANALYZER_SOURCE = "message_static_analyzer"
-MODEL_VERSION = "tfidf-logreg-v1"
-DEFAULT_MODEL_ARTIFACT_PATH = Path("models/artifacts/tfidf_logreg_v1.joblib")
+MODEL_VERSION = "message-hybrid-v2"
+DEFAULT_MODEL_ARTIFACT_PATH = Path("models/artifacts/message_classifier_v2.joblib")
+LEGACY_MODEL_ARTIFACT_PATH = Path("models/artifacts/tfidf_logreg_v1.joblib")
 DEFAULT_EVAL_ARTIFACT_PATH = Path("models/artifacts/tfidf_logreg_v1_eval_split.joblib")
 MAX_TXT_FILE_BYTES = 1 * 1024 * 1024  # 1 MB
 REJECTED_FILE_EXTENSIONS = frozenset({".eml", ".pdf", ".msg", ".docx", ".doc", ".exe", ".zip"})
@@ -198,11 +199,17 @@ def _resolve_artifact_path(artifact_path: str | Path | None) -> Path:
         if env_path:
             candidate = Path(env_path)
         else:
-            candidate = DEFAULT_MODEL_ARTIFACT_PATH
-            if not candidate.is_file():
-                backend_relative = Path(__file__).resolve().parents[2] / DEFAULT_MODEL_ARTIFACT_PATH
+            backend_root = Path(__file__).resolve().parents[2]
+            for rel_path in (DEFAULT_MODEL_ARTIFACT_PATH, LEGACY_MODEL_ARTIFACT_PATH):
+                if rel_path.is_file():
+                    candidate = rel_path
+                    break
+                backend_relative = backend_root / rel_path
                 if backend_relative.is_file():
                     candidate = backend_relative
+                    break
+            else:
+                candidate = DEFAULT_MODEL_ARTIFACT_PATH
 
     if not candidate.is_file():
         raise FileNotFoundError(f"Message model artifact not found at '{candidate}'.")
@@ -239,9 +246,9 @@ def _normalize_model_label(raw_label: Any) -> ModelLabel:
         return "phishing" if int(raw_label) == 1 else "legitimate"
 
     label_str = str(raw_label).strip().lower()
-    if label_str in {"phishing", "phish", "spam", "1", "true"}:
+    if label_str in {"phishing", "phish", "smishing", "1", "true"}:
         return "phishing"
-    if label_str in {"legitimate", "legit", "ham", "benign", "0", "false"}:
+    if label_str in {"legitimate", "legit", "ham", "spam", "benign", "0", "false"}:
         return "legitimate"
     return "phishing" if "phish" in label_str else "legitimate"
 
@@ -336,22 +343,44 @@ def analyze_message(
     text: Any,
     artifact_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Run offline rule feature extraction and TF-IDF model inference on a message."""
+    """Run offline rule feature extraction and ML model inference with missing-model fallback."""
     clean_text = _safe_text(text)
     features = extract_message_features(clean_text)
-    model, model_version = _load_model(artifact_path)
+    evidence = _build_message_evidence(features)
+
+    try:
+        model, model_version = _load_model(artifact_path)
+    except FileNotFoundError:
+        return {
+            "model_prediction": "inconclusive",
+            "model_confidence": 0.0,
+            "phishing_probability": None,
+            "model_available": False,
+            "features": features.to_dict(),
+            "evidence": evidence,
+            "model_version": "unavailable-fallback",
+        }
 
     probabilities = model.predict_proba([clean_text])[0]
-    classes = list(getattr(model, "classes_", ["legitimate", "phishing"]))
+    classes = [str(c).strip().lower() for c in getattr(model, "classes_", ["legitimate", "phishing"])]
     best_idx = max(range(len(probabilities)), key=lambda idx: float(probabilities[idx]))
     prediction = _normalize_model_label(classes[best_idx])
     confidence = float(max(0.0, min(1.0, float(probabilities[best_idx]))))
 
+    if "phishing" in classes:
+        phish_prob = float(probabilities[classes.index("phishing")])
+    elif "1" in classes:
+        phish_prob = float(probabilities[classes.index("1")])
+    else:
+        phish_prob = confidence if prediction == "phishing" else 1.0 - confidence
+
     return {
         "model_prediction": prediction,
         "model_confidence": confidence,
+        "phishing_probability": round(max(0.0, min(1.0, phish_prob)), 4),
+        "model_available": True,
         "features": features.to_dict(),
-        "evidence": _build_message_evidence(features),
+        "evidence": evidence,
         "model_version": model_version,
     }
 

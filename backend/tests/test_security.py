@@ -8,15 +8,26 @@ import urllib.request
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.pool import StaticPool
 
 from app.main import _get_allowed_origins, app, reset_rate_limiter
+from app.services.scan_repository import ScanRepository
 
 client = TestClient(app)
 
 
 @pytest.fixture(autouse=True)
-def _reset_limiter() -> None:
+def _reset_limiter(monkeypatch: pytest.MonkeyPatch) -> None:
     reset_rate_limiter()
+    test_repo = ScanRepository(
+        engine=create_engine(
+            "sqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+    )
+    monkeypatch.setattr("app.api.routes.get_scan_repository", lambda: test_repo)
 
 
 def test_cors_origins_include_vercel_localhost_and_chrome_extension(
@@ -107,8 +118,8 @@ def test_logging_never_leaks_secrets_or_raw_user_text(
 
 
 def test_zero_ssrf_to_user_supplied_url(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    monkeypatch.delenv("VIRUSTOTAL_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    monkeypatch.setenv("VIRUSTOTAL_API_KEY", "")
 
     requested_urls: list[str] = []
 

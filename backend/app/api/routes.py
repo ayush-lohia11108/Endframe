@@ -29,6 +29,7 @@ from app.services.message_analyzer import (
     extract_message_features,
     to_threat_evidence_items,
 )
+from app.services.osint_enrichment import enrich_target_osint
 from app.services.pdf_report import render_phishing_dna_pdf
 from app.services.qr_scanner import (
     MAX_QR_IMAGE_BYTES,
@@ -49,7 +50,7 @@ from app.services.screenshot_analyzer import (
     analyze_screenshot_bytes,
 )
 from app.services.url_analyzer import UrlValidationError, analyze_url
-from app.services.virustotal import check_url_reputation
+from app.services.url_ml_scorer import score_url_ml, to_url_ml_evidence
 
 router = APIRouter(prefix="/api", tags=["Analysis"])
 
@@ -184,6 +185,9 @@ async def investigate_endpoint(
     all_evidence: list[EvidenceItem] = []
     checked_channels: list[str] = []
     extra_limitations: list[str] = []
+    model_probabilities: dict[str, float | None] = {}
+    source_provenance: list[str] = []
+    osint_observations_dump: list[dict[str, Any]] = []
 
     if payload.url is not None:
         try:
@@ -203,23 +207,37 @@ async def investigate_endpoint(
 
     if payload.message is not None:
         checked_channels.append("message")
+        source_provenance.append("message_static_analyzer")
         message_analysis = _run_message_analysis(payload.message)
+        if message_analysis.get("model_available"):
+            source_provenance.append(
+                f"message_ml:{message_analysis.get('model_version', 'v2')}"
+            )
+            model_probabilities["message_phishing_probability"] = message_analysis.get(
+                "phishing_probability"
+            )
+        else:
+            model_probabilities["message_phishing_probability"] = None
         all_evidence.extend(to_threat_evidence_items(message_analysis.get("evidence") or []))
 
-        if (
+        if message_analysis.get("model_available") is False:
+            extra_limitations.append(
+                "Offline message ML artifact unavailable; deterministic message heuristics were used."
+            )
+        elif (
             message_analysis.get("model_prediction") == "phishing"
-            and isinstance(message_analysis.get("model_confidence"), (int, float))
-            and message_analysis["model_confidence"] >= 0.65
+            and isinstance(message_analysis.get("phishing_probability"), (int, float))
+            and message_analysis["phishing_probability"] >= 0.65
         ):
-            conf_val = float(message_analysis["model_confidence"])
+            conf_val = float(message_analysis["phishing_probability"])
             all_evidence.append(
                 EvidenceItem(
                     id=f"ev_{uuid.uuid4().hex[:12]}",
                     source="message",
                     category="ml_phishing_classifier",
                     detail=(
-                        f"Offline TF-IDF message classifier scored message as phishing "
-                        f"(confidence {conf_val:.2f})."
+                        f"Offline message ML classifier ({message_analysis.get('model_version', 'v2')}) "
+                        f"scored message phishing probability at {conf_val:.2f} (supporting indicator only)."
                     ),
                     weight=min(0.45, 0.25 + (conf_val - 0.5) * 0.4),
                     indicator_only=True,
@@ -291,6 +309,28 @@ async def investigate_endpoint(
                     indicator_only=True,
                 )
             )
+        if effective_url:
+            source_provenance.append("url_static_analyzer")
+            url_ml_pred = score_url_ml(effective_url)
+            if url_ml_pred.available and url_ml_pred.phishing_probability is not None:
+                source_provenance.append(f"url_ml:{url_ml_pred.model_version}")
+                model_probabilities["url_phishing_probability"] = url_ml_pred.phishing_probability
+                has_deterministic_url_or_brand = bool(url_analysis.evidence) or any(
+                    ev.source in {"url", "brand", "message", "qr", "screenshot"}
+                    for ev in all_evidence
+                )
+                if has_deterministic_url_or_brand:
+                    all_evidence.extend(to_url_ml_evidence(url_ml_pred))
+                elif url_ml_pred.phishing_probability >= 0.65:
+                    extra_limitations.append(
+                        f"Static URL ML classifier ({url_ml_pred.model_version}) estimated "
+                        f"phishing_probability={url_ml_pred.phishing_probability:.2f} without "
+                        "supporting deterministic indicators; kept separate from final risk score."
+                    )
+            elif url_ml_pred.error:
+                extra_limitations.append(
+                    f"URL ML classifier unavailable ({url_ml_pred.error}); deterministic static URL rules used."
+                )
 
     combined_text = "\n".join(
         part for part in (payload.message, payload.visible_text, payload.ocr_text) if part
@@ -301,15 +341,23 @@ async def investigate_endpoint(
     )
     if effective_url or combined_text:
         checked_channels.append("brand")
+        source_provenance.append("brand_analyzer")
     all_evidence.extend(brand_evidence)
 
-    # Optional external VirusTotal v3 check (never crashes local analysis)
+    # Passive OSINT enrichment (RDAP, DNS, crt.sh, URLhaus, VirusTotal, optional OpenPhish)
     external_reputation_status = "not_checked"
+    osint_evidence_ids: list[str] = []
+    osint_providers: list[str] = []
     if effective_url:
-        vt_res = await check_url_reputation(effective_url)
-        external_reputation_status = vt_res.status
-        all_evidence.extend(vt_res.evidence)
-        extra_limitations.extend(vt_res.limitations)
+        osint_summary = await enrich_target_osint(effective_url)
+        external_reputation_status = osint_summary.overall_reputation_status
+        osint_providers = list(osint_summary.enabled_providers)
+        osint_observations_dump = [obs.model_dump() for obs in osint_summary.observations]
+        for prov in osint_providers:
+            source_provenance.append(f"osint:{prov}")
+        osint_evidence_ids = [ev.id for ev in osint_summary.evidence]
+        all_evidence.extend(osint_summary.evidence)
+        extra_limitations.extend(osint_summary.limitations)
 
     chain = correlate_attack_chain(
         url=effective_url,
@@ -323,6 +371,34 @@ async def investigate_endpoint(
         qr_text=payload.qr_payload,
         ocr_text=payload.ocr_text,
     )
+
+    if osint_evidence_ids:
+        nodes = chain.attack_graph.setdefault("nodes", [])
+        edges = chain.attack_graph.setdefault("edges", [])
+        anchor_node = next(
+            (n for n in nodes if n.get("type") in {"domain", "url", "destination_url"}),
+            nodes[0] if nodes else None,
+        )
+        if anchor_node is not None:
+            osint_node_id = "node_osint_intelligence"
+            nodes.append(
+                {
+                    "id": osint_node_id,
+                    "type": "osint_intelligence",
+                    "label": "Passive OSINT Threat & Registration Intelligence",
+                    "evidence_ids": osint_evidence_ids,
+                    "metadata": {"providers": osint_providers},
+                }
+            )
+            edges.append(
+                {
+                    "id": f"edge_{uuid.uuid4().hex[:10]}",
+                    "source": anchor_node["id"],
+                    "target": osint_node_id,
+                    "relation": "corroborated_by_osint",
+                    "evidence_ids": osint_evidence_ids,
+                }
+            )
 
     # Include all remaining correlated evidence from attack_chain so graph IDs are 100% grounded
     existing_ids = {ev.id for ev in all_evidence}
@@ -388,13 +464,27 @@ async def investigate_endpoint(
         else ("suspicious" if risk_res.risk_score >= 30 else "low_risk_or_benign")
     )
 
+    source_provenance.append("attack_chain_correlator")
+    source_provenance.append("risk_engine")
+    source_provenance.append(f"explainer:{explanation_res.generation_mode}")
+
+    executive_summary = (
+        f"{explanation_res.headline} "
+        f"(Risk {risk_res.risk_score}/100 [{risk_res.severity}], "
+        f"Confidence {risk_res.confidence_level} [{risk_res.confidence_score:.2f}], "
+        f"Evidence quality: {risk_res.evidence_quality})."
+    )
+
     report = PhishingDNAReport(
         incident_id=f"inc_{uuid.uuid4().hex[:16]}",
+        executive_summary=executive_summary,
         risk_score=risk_res.risk_score,
         severity=risk_res.severity,
         confidence_score=risk_res.confidence_score,
         confidence_level=risk_res.confidence_level,
+        evidence_quality=risk_res.evidence_quality,
         threat_classification=classification,
+        model_probabilities=model_probabilities,
         suspected_brand=suspected_brand,
         evidence=all_evidence,
         attack_graph=AttackGraph.model_validate(chain.attack_graph),
@@ -407,8 +497,10 @@ async def investigate_endpoint(
             confidence_note=explanation_res.confidence_note,
             generation_mode=explanation_res.generation_mode,
         ),
+        osint_findings=osint_observations_dump,
         recommended_actions=explanation_res.recommended_actions,
         limitations=explanation_res.limitations,
+        source_provenance=list(dict.fromkeys(source_provenance)),
         external_reputation_status=external_reputation_status,
     )
 

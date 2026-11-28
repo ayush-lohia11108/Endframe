@@ -31,7 +31,7 @@ def _make_qr_bytes(payload: str, fmt: str = "PNG") -> bytes:
 def test_analyze_qr_valid_url_png_and_jpeg_zero_network(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "")
 
     png_bytes = _make_qr_bytes("https://sbi-login-check.xyz/kyc", fmt="PNG")
     resp = client.post(
@@ -80,7 +80,7 @@ def test_analyze_qr_valid_url_png_and_jpeg_zero_network(
 
 
 def test_analyze_qr_non_url_payload(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "")
     png_bytes = _make_qr_bytes("WIFI:S:OfficeGuest;T:WPA;P:pass1234;;", fmt="PNG")
     resp = client.post(
         "/api/analyze/qr",

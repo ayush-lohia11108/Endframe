@@ -7,6 +7,8 @@ from typing import Any
 
 import httpx
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.pool import StaticPool
 
 from app.main import app, reset_rate_limiter
 from app.services.message_analyzer import (
@@ -15,16 +17,23 @@ from app.services.message_analyzer import (
     validate_and_read_txt_bytes,
 )
 from app.services.qr_scanner import MAX_QR_IMAGE_BYTES
-from app.services.scan_repository import get_scan_repository
+from app.services.scan_repository import ScanRepository
 from app.services.screenshot_analyzer import MAX_SCREENSHOT_BYTES
 
 
 @pytest.fixture(autouse=True)
 def _reset_state(monkeypatch: pytest.MonkeyPatch) -> None:
     reset_rate_limiter()
-    get_scan_repository().reset_fallback()
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    monkeypatch.delenv("VIRUSTOTAL_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    monkeypatch.setenv("VIRUSTOTAL_API_KEY", "")
+    test_repo = ScanRepository(
+        engine=create_engine(
+            "sqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+    )
+    monkeypatch.setattr("app.api.routes.get_scan_repository", lambda: test_repo)
 
 
 def _post_asgi(path: str, **kwargs: Any) -> httpx.Response:

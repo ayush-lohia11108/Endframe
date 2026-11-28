@@ -1,30 +1,27 @@
-"""Offline baseline trainer comparing Logistic Regression vs Random Forest on static URL features.
+"""Offline trainer comparing Logistic Regression vs Random Forest (and XGBoost if installed) on static URL features.
 
-Extracts purely offline lexical/structural features via `app.services.url_analyzer`,
-strictly separates train/test splits, selects the better model, saves it via joblib,
-and records Precision, Recall, F1, confusion matrix, and FPR into `model_metadata`.
+Loads domain-aware cleaned splits (`url_train.parquet`, `url_val.parquet`, `url_test.parquet`),
+extracts strictly offline lexical/structural/brand features via `ml.url_features`,
+compares candidate models on the validation set ONLY, evaluates the selected winner
+once on the held-out test set, saves the artifact via joblib, writes an evaluation
+report JSON, and logs metrics into `model_metadata`.
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import joblib
+import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import (
-    accuracy_score,
-    confusion_matrix,
-    f1_score,
-    precision_score,
-    recall_score,
-)
 from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
@@ -34,138 +31,32 @@ from sqlalchemy.orm import Session
 
 from app.db.base import get_engine
 from app.db.models import ModelMetadata
-from app.services.url_analyzer import analyze_url
+from ml.evaluation import compute_classification_metrics
+from ml.url_features import URL_FEATURE_NAMES, extract_url_feature_vector
 
 logger = logging.getLogger(__name__)
 
-MODEL_NAME = "url_static_baseline"
-MODEL_VERSION = "url-baseline-v1"
-DEFAULT_ARTIFACT_PATH = (
-    Path(__file__).resolve().parents[1] / "models" / "artifacts" / "url_baseline_v1.joblib"
-)
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+PROCESSED_DATA_DIR = BACKEND_ROOT / "data" / "processed"
+DEFAULT_ARTIFACT_PATH = BACKEND_ROOT / "models" / "artifacts" / "url_classifier_v2.joblib"
+DEFAULT_REPORT_PATH = BACKEND_ROOT / "models" / "reports" / "url_eval_report.json"
 
-FEATURE_NAMES: tuple[str, ...] = (
-    "url_length",
-    "hostname_length",
-    "path_length",
-    "query_length",
-    "has_query",
-    "has_fragment",
-    "dot_count",
-    "hyphen_count",
-    "digit_count",
-    "label_count",
-    "subdomain_count",
-    "is_ip",
-    "is_idn",
-    "has_punycode",
-    "has_suspicious_tld",
-    "url_entropy",
-    "hostname_entropy",
-    "path_entropy",
-    "is_http",
-)
-
-# Balanced offline URL training corpus (phishing vs legitimate).
-URL_TRAINING_CORPUS: tuple[tuple[str, str], ...] = (
-    # Phishing-like static patterns (24)
-    ("http://192.168.1.45:8080/sbi/login.php", "phishing"),
-    ("https://xn--80ak6aa92e.com/apple-id/verify", "phishing"),
-    ("https://paypal-secure-login-verify.xyz/auth/session", "phishing"),
-    ("http://login.verify.account.microsoft.support-portal.tk/signin", "phishing"),
-    ("https://hdfc-kyc-update-alert.icu/netbanking/otp", "phishing"),
-    ("https://sbi-online-yono-verify.top/kyc?redirect=https://evil.xyz/steal", "phishing"),
-    ("http://198.51.100.77/admin/confirm-password", "phishing"),
-    ("https://icici-bank-reward-claim.cam/login?next=https://bad.tk/a", "phishing"),
-    ("https://x9k4m2p7q8z1v6b3n5w0.xyz/a1B2c3D4e5F6g7H8i9J0", "phishing"),
-    ("https://indiapost-parcel-fee.sbs/track/pay?id=99182&ref=sms&src=dl&tok=a1b2c3d4e5f6&redir=http://x.tk", "phishing"),
-    ("http://amazon-prime-billing-suspended.click/renew", "phishing"),
-    ("https://netflix-payment-update-required.rest/card", "phishing"),
-    ("https://axis-bank-auth-check.link/verify-pin", "phishing"),
-    ("http://paytm-kyc-helpdesk-online.work/wallet", "phishing"),
-    ("https://dhl-express-customs-clearance.gq/pay", "phishing"),
-    ("https://login.secure.apple.verify.session-check.ml/id", "phishing"),
-    ("http://203.0.113.19/oauth/authorize", "phishing"),
-    ("https://incometax-refund-portal-in.buzz/claim", "phishing"),
-    ("https://coinbase-wallet-security-alert.cfd/2fa", "phishing"),
-    ("http://docusign-view-invoice-urgent.mov/sign", "phishing"),
-    ("https://phonepe-upi-cashback-claim.quest/upi", "phishing"),
-    ("https://github-token-security-verify.zip/login", "phishing"),
-    ("http://kotak-mahindra-kyc-update.ga/verify", "phishing"),
-    ("https://stripe-payout-hold-verify.cf/account", "phishing"),
-    # Legitimate static patterns (24)
-    ("https://www.google.com/search?q=fastapi", "legitimate"),
-    ("https://github.com/fastapi/fastapi", "legitimate"),
-    ("https://docs.python.org/3/library/urllib.parse.html", "legitimate"),
-    ("https://www.sbi.co.in/web/personal-banking", "legitimate"),
-    ("https://www.hdfcbank.com/personal/ways-to-bank", "legitimate"),
-    ("https://www.icicibank.com/personal-banking", "legitimate"),
-    ("https://www.paypal.com/us/home", "legitimate"),
-    ("https://login.microsoftonline.com/", "legitimate"),
-    ("https://www.apple.com/icloud/", "legitimate"),
-    ("https://www.amazon.in/gp/help/customer/display.html", "legitimate"),
-    ("https://www.netflix.com/browse", "legitimate"),
-    ("https://www.dhl.com/en/express/tracking.html", "legitimate"),
-    ("https://www.indiapost.gov.in/vas/Pages/IndiaPostHome.aspx", "legitimate"),
-    ("https://www.incometax.gov.in/iec/foportal/", "legitimate"),
-    ("https://www.npci.org.in/what-we-do/upi/product-overview", "legitimate"),
-    ("https://en.wikipedia.org/wiki/Phishing", "legitimate"),
-    ("https://stackoverflow.com/questions/tagged/python", "legitimate"),
-    ("https://pypi.org/project/scikit-learn/", "legitimate"),
-    ("https://www.axisbank.com/retail/cards", "legitimate"),
-    ("https://www.kotak.com/en/personal-banking.html", "legitimate"),
-    ("https://paytm.com/recharge", "legitimate"),
-    ("https://www.phonepe.com/business-solutions/", "legitimate"),
-    ("https://www.linkedin.com/feed/", "legitimate"),
-    ("https://developer.mozilla.org/en-US/docs/Web/HTTP", "legitimate"),
-)
-
-
-def extract_url_feature_vector(url: str) -> list[float]:
-    """Extract a deterministic numeric feature vector from static URL analysis."""
-    f = analyze_url(url).features
-    return [
-        float(f.url_length),
-        float(f.hostname_length),
-        float(f.path_length),
-        float(f.query_length),
-        1.0 if f.has_query else 0.0,
-        1.0 if f.has_fragment else 0.0,
-        float(f.dot_count),
-        float(f.hyphen_count),
-        float(f.digit_count),
-        float(f.label_count),
-        float(f.subdomain_count),
-        1.0 if f.is_ip else 0.0,
-        1.0 if f.is_idn else 0.0,
-        1.0 if f.has_punycode else 0.0,
-        1.0 if f.has_suspicious_tld else 0.0,
-        float(f.url_entropy),
-        float(f.hostname_entropy),
-        float(f.path_entropy),
-        1.0 if f.scheme == "http" else 0.0,
-    ]
-
-
-@dataclass(frozen=True)
-class ModelEvalMetrics:
-    algorithm: str
-    accuracy: float
-    precision: float
-    recall: float
-    f1: float
-    false_positive_rate: float
-    confusion_matrix: list[list[int]]
+MODEL_NAME = "url_static_classifier"
+MODEL_VERSION = "url-classifier-v2"
+URL_LABELS = ["legitimate", "phishing"]
 
 
 @dataclass(frozen=True)
 class UrlTrainingResult:
+    """Summary of URL model training, validation selection, and test evaluation."""
+
     model_name: str
     model_version: str
     selected_algorithm: str
     artifact_path: str
     artifact_hash: str
     training_samples: int
+    validation_samples: int
     test_samples: int
     accuracy: float
     precision: float
@@ -173,69 +64,100 @@ class UrlTrainingResult:
     f1: float
     false_positive_rate: float
     confusion_matrix: list[list[int]]
-    comparison: dict[str, dict[str, Any]]
+    validation_comparison: dict[str, dict[str, Any]]
+    test_metrics: dict[str, Any]
     logged_to_db: bool
 
-
-def _evaluate(name: str, estimator: Any, X_test: list[list[float]], y_test: list[str]) -> ModelEvalMetrics:
-    y_pred = estimator.predict(X_test)
-    acc = float(accuracy_score(y_test, y_pred))
-    prec = float(precision_score(y_test, y_pred, pos_label="phishing", zero_division=0))
-    rec = float(recall_score(y_test, y_pred, pos_label="phishing", zero_division=0))
-    f1 = float(f1_score(y_test, y_pred, pos_label="phishing", zero_division=0))
-    cm = confusion_matrix(y_test, y_pred, labels=["legitimate", "phishing"])
-    tn, fp, fn, tp = int(cm[0][0]), int(cm[0][1]), int(cm[1][0]), int(cm[1][1])
-    fpr = float(fp / (fp + tn)) if (fp + tn) > 0 else 0.0
-    return ModelEvalMetrics(
-        algorithm=name,
-        accuracy=round(acc, 4),
-        precision=round(prec, 4),
-        recall=round(rec, 4),
-        f1=round(f1, 4),
-        false_positive_rate=round(fpr, 4),
-        confusion_matrix=[[tn, fp], [fn, tp]],
-    )
+    @property
+    def comparison(self) -> dict[str, dict[str, Any]]:
+        """Backward-compatible alias for validation_comparison."""
+        return self.validation_comparison
 
 
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
             digest.update(chunk)
     return digest.hexdigest()
 
 
-def log_url_model_metadata(
-    result: UrlTrainingResult,
-    *,
-    session: Session | None = None,
-) -> bool:
-    """Persist URL model metrics and comparison summary into `model_metadata`."""
+def _load_splits(
+    processed_dir: Path,
+    corpus: tuple[tuple[str, str], ...] | None,
+    random_state: int,
+) -> tuple[list[str], list[str], list[str], list[str], list[str], list[str], str]:
+    """Load processed parquet splits, or split an explicit corpus for unit tests."""
+    train_p = processed_dir / "url_train.parquet"
+    val_p = processed_dir / "url_val.parquet"
+    test_p = processed_dir / "url_test.parquet"
+
+    if corpus is None and train_p.exists() and val_p.exists() and test_p.exists():
+        tr = pd.read_parquet(train_p)
+        va = pd.read_parquet(val_p)
+        te = pd.read_parquet(test_p)
+        return (
+            tr["url"].astype(str).tolist(),
+            tr["label"].astype(str).tolist(),
+            va["url"].astype(str).tolist(),
+            va["label"].astype(str).tolist(),
+            te["url"].astype(str).tolist(),
+            te["label"].astype(str).tolist(),
+            "processed_parquet",
+        )
+
+    if corpus is None:
+        raise FileNotFoundError(
+            f"Processed URL splits not found in {processed_dir}. Run `python -m ml.clean_and_split` first."
+        )
+
+    urls = [u for u, _ in corpus]
+    labels = [lbl for _, lbl in corpus]
+    u_tr_va, u_te, y_tr_va, y_te = train_test_split(
+        urls, labels, test_size=0.2, stratify=labels, random_state=random_state
+    )
+    u_tr, u_va, y_tr, y_va = train_test_split(
+        u_tr_va, y_tr_va, test_size=0.25, stratify=y_tr_va, random_state=random_state
+    )
+    return u_tr, y_tr, u_va, y_va, u_te, y_te, "custom_corpus"
+
+
+def log_url_model_metadata(result: UrlTrainingResult, session: Session | None = None) -> bool:
+    """Persist URL model metrics to `model_metadata` table."""
     owns_session = session is None
-    if owns_session:
+    if session is None:
         try:
             session = Session(bind=get_engine())
         except SQLAlchemyError as exc:
-            logger.warning("Could not initialize DB session for model_metadata: %s", exc)
+            logger.warning("Skipping url model_metadata DB log (%s).", type(exc).__name__)
             return False
 
-    assert session is not None
-    notes_payload = json.dumps(
-        {
-            "selected_algorithm": result.selected_algorithm,
-            "confusion_matrix_labels": ["legitimate", "phishing"],
-            "confusion_matrix": result.confusion_matrix,
-            "false_positive_rate": result.false_positive_rate,
-            "test_samples": result.test_samples,
-            "comparison": result.comparison,
-        }
-    )
     try:
+        existing_active = session.scalars(
+            select(ModelMetadata).where(
+                ModelMetadata.model_name == result.model_name,
+                ModelMetadata.is_active.is_(True),
+            )
+        ).all()
+        for row in existing_active:
+            if row.model_version != result.model_version:
+                row.is_active = False
+
         existing = session.scalar(
             select(ModelMetadata).where(
                 ModelMetadata.model_name == result.model_name,
                 ModelMetadata.model_version == result.model_version,
             )
+        )
+        notes_payload = json.dumps(
+            {
+                "selected_algorithm": result.selected_algorithm,
+                "false_positive_rate": result.false_positive_rate,
+                "confusion_matrix": result.confusion_matrix,
+                "validation_comparison": result.validation_comparison,
+                "test_metrics": result.test_metrics,
+                "feature_count": len(URL_FEATURE_NAMES),
+            }
         )
         if existing is None:
             session.add(
@@ -244,7 +166,7 @@ def log_url_model_metadata(
                     model_version=result.model_version,
                     artifact_path=result.artifact_path,
                     artifact_hash=result.artifact_hash,
-                    framework="sklearn",
+                    framework="scikit-learn",
                     accuracy=result.accuracy,
                     precision_score=result.precision,
                     recall_score=result.recall,
@@ -280,60 +202,96 @@ def log_url_model_metadata(
 
 def train_url_model(
     *,
-    corpus: tuple[tuple[str, str], ...] = URL_TRAINING_CORPUS,
+    corpus: tuple[tuple[str, str], ...] | None = None,
+    processed_dir: Path = PROCESSED_DATA_DIR,
     artifact_path: Path | str = DEFAULT_ARTIFACT_PATH,
-    test_size: float = 0.25,
+    report_path: Path | str | None = DEFAULT_REPORT_PATH,
     random_state: int = 42,
     session: Session | None = None,
     log_to_db: bool = True,
 ) -> UrlTrainingResult:
-    """Compare Logistic Regression vs Random Forest on static URL features and save the winner."""
-    urls = [u for u, _ in corpus]
-    labels = [lbl for _, lbl in corpus]
-
-    X_urls_train, X_urls_test, y_train, y_test = train_test_split(
-        urls,
-        labels,
-        test_size=test_size,
-        stratify=labels,
-        random_state=random_state,
+    """Train Logistic Regression & Random Forest (plus XGBoost if installed), select on val, evaluate on test."""
+    u_tr, y_tr, u_va, y_va, u_te, y_te, data_source = _load_splits(
+        processed_dir, corpus, random_state
     )
 
-    X_train = [extract_url_feature_vector(u) for u in X_urls_train]
-    X_test = [extract_url_feature_vector(u) for u in X_urls_test]
+    X_train = [extract_url_feature_vector(u) for u in u_tr]
+    X_val = [extract_url_feature_vector(u) for u in u_va]
+    X_test = [extract_url_feature_vector(u) for u in u_te]
 
-    logreg = Pipeline(
-        steps=[
-            ("scaler", StandardScaler()),
-            (
-                "clf",
-                LogisticRegression(
-                    max_iter=1000,
-                    class_weight="balanced",
-                    random_state=random_state,
+    candidates: dict[str, Any] = {
+        "logistic_regression": Pipeline(
+            steps=[
+                ("scaler", StandardScaler()),
+                (
+                    "clf",
+                    LogisticRegression(
+                        max_iter=1000,
+                        class_weight="balanced",
+                        random_state=random_state,
+                    ),
                 ),
-            ),
-        ]
+            ]
+        ),
+        "random_forest": RandomForestClassifier(
+            n_estimators=250,
+            max_depth=24,
+            min_samples_leaf=2,
+            class_weight="balanced",
+            random_state=random_state,
+            n_jobs=-1,
+        ),
+    }
+
+    try:
+        from xgboost import XGBClassifier  # type: ignore[import-not-found]
+
+        candidates["xgboost"] = XGBClassifier(
+            n_estimators=200,
+            max_depth=6,
+            learning_rate=0.1,
+            random_state=random_state,
+            eval_metric="logloss",
+        )
+    except ImportError:
+        pass
+
+    val_comparison: dict[str, dict[str, Any]] = {}
+    fitted_models: dict[str, Any] = {}
+    for name, estimator in candidates.items():
+        if name == "xgboost":
+            y_tr_bin = [1 if y == "phishing" else 0 for y in y_tr]
+            estimator.fit(X_train, y_tr_bin)
+            raw_pred = estimator.predict(X_val)
+            y_val_pred = ["phishing" if int(p) == 1 else "legitimate" for p in raw_pred]
+        else:
+            estimator.fit(X_train, y_tr)
+            y_val_pred = estimator.predict(X_val).tolist()
+
+        fitted_models[name] = estimator
+        val_comparison[name] = compute_classification_metrics(
+            y_va, y_val_pred, labels=URL_LABELS, positive_label="phishing"
+        )
+
+    best_name = max(
+        val_comparison.keys(),
+        key=lambda k: (
+            val_comparison[k]["f1"],
+            -val_comparison[k]["false_positive_rate"],
+            val_comparison[k]["accuracy"],
+        ),
     )
-    rf = RandomForestClassifier(
-        n_estimators=100,
-        class_weight="balanced",
-        random_state=random_state,
-    )
+    best_model = fitted_models[best_name]
 
-    logreg.fit(X_train, y_train)
-    rf.fit(X_train, y_train)
+    # Single held-out test evaluation (never used for selection or tuning)
+    if best_name == "xgboost":
+        raw_test_pred = best_model.predict(X_test)
+        y_test_pred = ["phishing" if int(p) == 1 else "legitimate" for p in raw_test_pred]
+    else:
+        y_test_pred = best_model.predict(X_test).tolist()
 
-    logreg_metrics = _evaluate("logistic_regression", logreg, X_test, y_test)
-    rf_metrics = _evaluate("random_forest", rf, X_test, y_test)
-
-    candidates = [
-        (logreg, logreg_metrics),
-        (rf, rf_metrics),
-    ]
-    best_model, best_metrics = max(
-        candidates,
-        key=lambda item: (item[1].f1, -item[1].false_positive_rate, item[1].accuracy),
+    test_metrics = compute_classification_metrics(
+        y_te, y_test_pred, labels=URL_LABELS, positive_label="phishing"
     )
 
     out_path = Path(artifact_path)
@@ -343,41 +301,88 @@ def train_url_model(
             "pipeline": best_model,
             "model_name": MODEL_NAME,
             "model_version": MODEL_VERSION,
-            "selected_algorithm": best_metrics.algorithm,
-            "feature_names": FEATURE_NAMES,
-            "metrics": best_metrics.__dict__,
+            "selected_algorithm": best_name,
+            "feature_names": URL_FEATURE_NAMES,
+            "labels": URL_LABELS,
+            "data_source": data_source,
+            "validation_comparison": val_comparison,
+            "test_metrics": test_metrics,
+            "trained_at": datetime.now(UTC).isoformat(),
         },
         out_path,
     )
-
     artifact_hash = _sha256_file(out_path)
-    comparison = {
-        "logistic_regression": logreg_metrics.__dict__,
-        "random_forest": rf_metrics.__dict__,
-    }
+
+    if report_path is not None:
+        r_path = Path(report_path)
+        r_path.parent.mkdir(parents=True, exist_ok=True)
+        r_path.write_text(
+            json.dumps(
+                {
+                    "generated_at": datetime.now(UTC).isoformat(),
+                    "model_name": MODEL_NAME,
+                    "model_version": MODEL_VERSION,
+                    "data_source": data_source,
+                    "selection_criterion": "validation_f1 (tie-break: lowest validation_fpr, highest validation_accuracy)",
+                    "selected_algorithm": best_name,
+                    "split_sizes": {
+                        "train": len(X_train),
+                        "val": len(X_val),
+                        "test": len(X_test),
+                    },
+                    "feature_names": list(URL_FEATURE_NAMES),
+                    "validation_comparison": val_comparison,
+                    "test_evaluation": test_metrics,
+                    "artifact_path": str(out_path),
+                    "artifact_hash": artifact_hash,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
 
     result = UrlTrainingResult(
         model_name=MODEL_NAME,
         model_version=MODEL_VERSION,
-        selected_algorithm=best_metrics.algorithm,
+        selected_algorithm=best_name,
         artifact_path=str(out_path),
         artifact_hash=artifact_hash,
         training_samples=len(X_train),
+        validation_samples=len(X_val),
         test_samples=len(X_test),
-        accuracy=best_metrics.accuracy,
-        precision=best_metrics.precision,
-        recall=best_metrics.recall,
-        f1=best_metrics.f1,
-        false_positive_rate=best_metrics.false_positive_rate,
-        confusion_matrix=best_metrics.confusion_matrix,
-        comparison=comparison,
+        accuracy=test_metrics["accuracy"],
+        precision=test_metrics["precision"],
+        recall=test_metrics["recall"],
+        f1=test_metrics["f1"],
+        false_positive_rate=test_metrics["false_positive_rate"],
+        confusion_matrix=test_metrics["confusion_matrix"],
+        validation_comparison=val_comparison,
+        test_metrics=test_metrics,
         logged_to_db=False,
     )
 
     logged = log_url_model_metadata(result, session=session) if log_to_db else False
-    return UrlTrainingResult(**{**result.__dict__, "logged_to_db": logged})
+    return UrlTrainingResult(**{**asdict(result), "logged_to_db": logged})
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train and evaluate PhishGuard URL classifier.")
+    parser.add_argument("--processed-dir", type=Path, default=PROCESSED_DATA_DIR)
+    parser.add_argument("--artifact-path", type=Path, default=DEFAULT_ARTIFACT_PATH)
+    parser.add_argument("--report-path", type=Path, default=DEFAULT_REPORT_PATH)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--no-db", action="store_true")
+    args = parser.parse_args()
+
+    res = train_url_model(
+        processed_dir=args.processed_dir,
+        artifact_path=args.artifact_path,
+        report_path=args.report_path,
+        random_state=args.seed,
+        log_to_db=not args.no_db,
+    )
+    print(json.dumps(asdict(res), indent=2))
 
 
 if __name__ == "__main__":
-    summary = train_url_model()
-    print(json.dumps(summary.__dict__, indent=2))
+    main()

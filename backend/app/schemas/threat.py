@@ -24,7 +24,7 @@ class EvidenceItem(BaseModel):
     """Explainable threat signal item for PhishingDNAReport."""
 
     id: str = Field(..., description="Unique evidence identifier.")
-    source: Literal["url", "message", "brand", "qr", "screenshot", "virustotal"] = Field(
+    source: Literal["url", "message", "brand", "qr", "screenshot", "virustotal", "osint"] = Field(
         ..., description="Detection channel or intelligence source that produced this signal."
     )
     category: str = Field(..., description="Normalized signal category.")
@@ -208,6 +208,10 @@ class PhishingDNAReport(BaseModel):
     """Unified Phishing DNA threat intelligence report."""
 
     incident_id: str = Field(..., description="Unique incident identifier.")
+    executive_summary: str = Field(
+        default="",
+        description="Concise executive summary of the unified PhishingDNA investigation.",
+    )
     risk_score: int = Field(
         ..., ge=0, le=100, description="Aggregate risk score from 0 to 100."
     )
@@ -220,8 +224,16 @@ class PhishingDNAReport(BaseModel):
     confidence_level: Literal["low", "medium", "high"] = Field(
         ..., description="Categorical confidence level."
     )
+    evidence_quality: Literal["low", "medium", "high"] = Field(
+        default="low",
+        description="Quality/corroboration tier of collected evidence.",
+    )
     threat_classification: str = Field(
         ..., description="Overall threat classification label."
+    )
+    model_probabilities: dict[str, float | None] = Field(
+        default_factory=dict,
+        description="Raw ML classifier probabilities kept separate from risk_score and confidence.",
     )
     suspected_brand: str | None = Field(
         default=None, description="Suspected impersonated brand, if detected."
@@ -233,8 +245,16 @@ class PhishingDNAReport(BaseModel):
     )
     attacker_intent: AttackerIntentHypothesis
     explanation: ThreatExplanation
+    osint_findings: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="Structured passive OSINT observations (RDAP, DNS, crt.sh, threat feeds).",
+    )
     recommended_actions: list[str] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
+    source_provenance: list[str] = Field(
+        default_factory=list,
+        description="Analyzers and passive intelligence providers that contributed to this report.",
+    )
     external_reputation_status: str = Field(
         default="not_checked",
         description="Status of optional external reputation lookups (e.g., VirusTotal).",
