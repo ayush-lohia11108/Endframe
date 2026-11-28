@@ -7,6 +7,8 @@
  * unchanged.
  */
 
+import type { MessageAnalysisDetails } from "./messageScanner";
+
 /* ── Risk levels ───────────────────────────────────────────────────── */
 
 export type RiskLevel =
@@ -47,6 +49,14 @@ export interface ScanReport {
   recommendations: string[];
   /** Explicit note on what the analysis cannot guarantee. */
   limitations: string;
+  /** Optional backend scan identifier when provided. */
+  scanId?: string;
+  /** Original risk_level string returned by backend JSON (e.g. "inconclusive"). */
+  rawRiskLevel?: string;
+  /** True when backend returned null risk_score or inconclusive risk_level. */
+  isInconclusive?: boolean;
+  /** Optional structured message analysis fields returned by backend JSON. */
+  messageDetails?: MessageAnalysisDetails;
 }
 
 /* ── Raw backend response (snake_case from FastAPI) ────────────────── */

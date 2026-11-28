@@ -74,6 +74,7 @@ const CAPABILITIES: CapabilityCardProps[] = [
     description:
       "Paste a suspicious email, SMS, or chat message. PhishGuard extracts embedded links, flags social-engineering patterns, and runs a text classifier to surface risk indicators.",
     available: true,
+    href: "/scanner/message",
   },
   {
     icon: <QrCode className="h-5 w-5" />,
