@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-11-28T18:18:09.555170+00:00",
+  "generated_at": "2026-11-28T19:28:16.076814+00:00",
   "model_name": "url_static_classifier",
   "model_version": "url-classifier-v2",
   "data_source": "processed_parquet",
@@ -163,6 +163,6 @@
     },
     "sample_count": 1592
   },
-  "artifact_path": "C:\\Users\\akhil\\AppData\\Local\\Temp\\pytest-of-akhil\\pytest-33\\test_train_url_model_compares_0\\url_baseline_v1.joblib",
-  "artifact_hash": "8af6bd3171017fa5243e5ced0ba8f7e9c36438a78969f5cd118d3183e17d8bd0"
+  "artifact_path": "C:\\Users\\akhil\\AppData\\Local\\Temp\\pytest-of-akhil\\pytest-37\\test_train_url_model_compares_0\\url_baseline_v1.joblib",
+  "artifact_hash": "68f07a9504b3fcb7215790481625d582a7f2e3b7dfecdf569857c3adfb1191e7"
 }

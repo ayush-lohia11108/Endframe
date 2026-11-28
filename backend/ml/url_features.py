@@ -131,7 +131,7 @@ def _fallback_parse_features(raw_url: str) -> dict[str, float]:
 def extract_url_feature_vector(url: str) -> list[float]:
     """Extract fixed-order static feature vector for a URL string."""
     try:
-        analysis = analyze_url(url)
+        analysis = analyze_url(url, include_risk_scoring=False)
         feats = analysis.features
         norm_url = analysis.normalized_url
         parsed = urlparse(norm_url)

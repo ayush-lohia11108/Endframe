@@ -133,3 +133,129 @@ chrome.contextMenus.onClicked.addListener(async (info) => {
     }
   }
 });
+
+async function fetchJsonWithTimeout(url, options, timeoutMs = 12000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, { ...options, signal: controller.signal });
+    let payload = null;
+    try {
+      payload = await response.json();
+    } catch {
+      payload = null;
+    }
+    if (!response.ok) {
+      throw new Error(extractApiError(response.status, payload));
+    }
+    return payload;
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      throw new Error("PhishGuard backend request timed out.");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function handleGmailEmailScan(payload) {
+  const sender = typeof payload?.sender === "string" ? payload.sender.trim() : "";
+  const subject = typeof payload?.subject === "string" ? payload.subject.trim() : "";
+  const body = typeof payload?.body === "string" ? payload.body.trim() : "";
+  const rawUrls = Array.isArray(payload?.urls) ? payload.urls : [];
+  const validUrls = rawUrls.filter((u) => isSupportedHttpUrl(u)).slice(0, 5);
+
+  if (!body && validUrls.length === 0) {
+    return {
+      ok: false,
+      error: "Email body is empty and contains no valid HTTP/HTTPS URLs to scan."
+    };
+  }
+
+  const { backendUrl, frontendUrl } = await getConfig();
+  const parts = [];
+  if (subject) parts.push(`Subject: ${subject}`);
+  if (sender) parts.push(`From: ${sender}`);
+  if (body) parts.push(body);
+  const combinedMessage = parts.join("\n").slice(0, 18000);
+
+  const investigateBody = {
+    message: combinedMessage || validUrls[0],
+    ...(validUrls[0] ? { url: validUrls[0] } : {})
+  };
+
+  let report = null;
+  let urlResults = [];
+  try {
+    const [investigateRes, perUrlRes] = await Promise.all([
+      fetchJsonWithTimeout(
+        `${backendUrl}/api/investigate`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(investigateBody)
+        },
+        35000
+      ),
+      Promise.all(
+        validUrls.map(async (u) => {
+          try {
+            const res = await fetchJsonWithTimeout(
+              `${backendUrl}/api/analyze/url`,
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ url: u })
+              },
+              15000
+            );
+            return {
+              url: u,
+              classification: res.classification,
+              risk_level: res.risk_level,
+              risk_score: res.risk_score
+            };
+          } catch (err) {
+            return {
+              url: u,
+              error: err instanceof Error ? err.message : "URL analysis failed"
+            };
+          }
+        })
+      )
+    ]);
+    report = investigateRes;
+    urlResults = perUrlRes;
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error
+          ? err.message
+          : "PhishGuard backend is unavailable. Unable to scan email."
+    };
+  }
+
+  return {
+    ok: true,
+    report,
+    urlResults,
+    frontendUrl
+  };
+}
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (!message || message.type !== "PG_SCAN_EMAIL") {
+    return false;
+  }
+  handleGmailEmailScan(message.payload)
+    .then((res) => sendResponse(res))
+    .catch((err) =>
+      sendResponse({
+        ok: false,
+        error: err instanceof Error ? err.message : "Email scan failed."
+      })
+    );
+  return true;
+});

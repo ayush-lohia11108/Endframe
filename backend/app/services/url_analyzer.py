@@ -517,7 +517,7 @@ class URLAnalyzer:
     def __init__(self, config: UrlAnalyzerConfig | None = None) -> None:
         self.config = config or load_url_analyzer_config()
 
-    def analyze(self, raw_url: str) -> UrlAnalysisResponse:
+    def analyze(self, raw_url: str, *, include_risk_scoring: bool = True) -> UrlAnalysisResponse:
         """Analyze a URL statically without making any outbound network requests."""
         ctx = validate_and_normalize_url(raw_url, self.config)
         structure = extract_domain_structure(ctx.ascii_hostname, ctx.is_ip)
@@ -832,9 +832,8 @@ class URLAnalyzer:
         return recommendations
 
     def _build_limitations(self, ctx: _ParsedUrlContext) -> list[str]:
-        """Return transparent scope and capability limitations for this milestone."""
+        """Return transparent scope and capability limitations for static URL analysis."""
         limitations = [
-            "Risk scoring and final classification are disabled in this milestone (risk_score is null; risk_level and classification are inconclusive).",
             "Analysis is purely static and lexical; no DNS resolution, TLS inspection, WHOIS lookup, or outbound HTTP requests are performed.",
             "Domain and subdomain extraction uses tldextract's offline Public Suffix List snapshot with zero network calls.",
         ]
@@ -845,8 +844,168 @@ class URLAnalyzer:
         return limitations
 
 
+_URL_EVIDENCE_WEIGHTS: dict[str, float] = {
+    "info": 0.12,
+    "low": 0.28,
+    "medium": 0.50,
+    "high": 0.78,
+}
+
+
+def _apply_conservative_url_scoring(response: UrlAnalysisResponse) -> UrlAnalysisResponse:
+    """Combine static URL evidence, offline brand signals, and ML scorer via risk_engine."""
+    from app.schemas.threat import EvidenceItem as ThreatEvidenceItem
+    from app.services.brand_analyzer import analyze_brand
+    from app.services.risk_engine import compute_risk_assessment
+    from app.services.url_ml_scorer import score_url_ml, to_url_ml_evidence
+
+    static_evidence = list(response.evidence)
+    brand_items = analyze_brand(response.normalized_url)
+    ml_pred = score_url_ml(response.normalized_url)
+
+    # Merge brand signals into UrlAnalysisResponse.evidence for transparency
+    merged_url_evidence = list(static_evidence)
+    for b_ev in brand_items:
+        merged_url_evidence.append(
+            EvidenceItem(
+                id=b_ev.id,
+                type=b_ev.category,
+                title=b_ev.category.replace("_", " ").title(),
+                description=b_ev.detail,
+                severity="high" if b_ev.weight >= 0.7 else ("medium" if b_ev.weight >= 0.4 else "low"),
+                source="brand_analyzer",
+            )
+        )
+
+    extra_limitations: list[str] = []
+    if not ml_pred.available:
+        extra_limitations.append(
+            f"Offline URL ML model is unavailable ({ml_pred.error or 'missing artifact'}); "
+            "returning an inconclusive assessment."
+        )
+        return response.model_copy(
+            update={
+                "evidence": merged_url_evidence,
+                "risk_score": None,
+                "risk_level": "inconclusive",
+                "classification": "inconclusive",
+                "confidence_score": None,
+                "confidence_level": None,
+                "model_probability": None,
+                "limitations": list(dict.fromkeys([*response.limitations, *extra_limitations])),
+            }
+        )
+
+    ml_prob = float(ml_pred.phishing_probability or 0.0)
+    has_deterministic = bool(static_evidence) or bool(brand_items)
+
+    # Never classify as safe solely because no static indicators were found.
+    # Require low ML phishing probability AND zero static/brand indicators, or inconclusive on ambiguous ML-only band.
+    if not has_deterministic:
+        if 0.35 <= ml_prob < 0.65:
+            extra_limitations.append(
+                f"No deterministic static/brand indicators were found and ML phishing probability "
+                f"({ml_prob:.2f}) is in the ambiguous range; returning an inconclusive result."
+            )
+            return response.model_copy(
+                update={
+                    "evidence": merged_url_evidence,
+                    "risk_score": None,
+                    "risk_level": "inconclusive",
+                    "classification": "inconclusive",
+                    "confidence_score": 0.25,
+                    "confidence_level": "low",
+                    "model_probability": round(ml_prob, 4),
+                    "limitations": list(dict.fromkeys([*response.limitations, *extra_limitations])),
+                }
+            )
+        if ml_prob < 0.35:
+            low_score = round(ml_prob * 25.0)
+            extra_limitations.append(
+                "No static or brand indicators were observed and the offline ML model scored low phishing probability; "
+                "live DNS/OSINT and page content were not inspected."
+            )
+            return response.model_copy(
+                update={
+                    "evidence": merged_url_evidence,
+                    "risk_score": float(low_score),
+                    "risk_level": "low",
+                    "classification": "safe",
+                    "confidence_score": 0.38,
+                    "confidence_level": "low",
+                    "model_probability": round(ml_prob, 4),
+                    "limitations": list(dict.fromkeys([*response.limitations, *extra_limitations])),
+                }
+            )
+
+    # Convert deterministic + brand + ML signals into ThreatEvidenceItem for risk_engine
+    threat_items: list[ThreatEvidenceItem] = [
+        ThreatEvidenceItem(
+            id=ev.id,
+            source="url",
+            category=ev.type,
+            detail=ev.description,
+            weight=_URL_EVIDENCE_WEIGHTS.get(ev.severity, 0.25),
+            indicator_only=True,
+        )
+        for ev in static_evidence
+    ]
+    threat_items.extend(brand_items)
+
+    ml_evidence = to_url_ml_evidence(ml_pred)
+    threat_items.extend(ml_evidence)
+    for m_ev in ml_evidence:
+        merged_url_evidence.append(
+            EvidenceItem(
+                id=m_ev.id,
+                type=m_ev.category,
+                title="Offline URL ML Classifier Signal",
+                description=m_ev.detail,
+                severity="medium",
+                source="url_ml_scorer",
+            )
+        )
+
+    risk_res = compute_risk_assessment(
+        threat_items,
+        checked_channels=["url", "brand"] if brand_items else ["url"],
+        skipped_channels=["message", "qr", "screenshot"],
+        external_reputation_status="not_checked",
+        extra_limitations=extra_limitations,
+    )
+
+    if not has_deterministic:
+        # ML-only high probability with zero static/brand indicators: never classify as malicious, cap as suspicious
+        classification = "suspicious"
+    elif risk_res.risk_score >= 65:
+        classification = "malicious"
+    elif risk_res.risk_score >= 30:
+        classification = "suspicious"
+    else:
+        classification = "safe"
+
+    return response.model_copy(
+        update={
+            "evidence": merged_url_evidence,
+            "risk_score": float(risk_res.risk_score),
+            "risk_level": risk_res.severity,
+            "classification": classification,
+            "confidence_score": risk_res.confidence_score,
+            "confidence_level": risk_res.confidence_level,
+            "model_probability": round(ml_prob, 4),
+            "limitations": list(dict.fromkeys([*response.limitations, *risk_res.limitations])),
+        }
+    )
+
+
 def analyze_url(
-    raw_url: str, config: UrlAnalyzerConfig | None = None
+    raw_url: str,
+    config: UrlAnalyzerConfig | None = None,
+    *,
+    include_risk_scoring: bool = True,
 ) -> UrlAnalysisResponse:
-    """Convenience function to run static analysis on a single URL."""
-    return URLAnalyzer(config=config).analyze(raw_url)
+    """Convenience function to run static analysis and conservative scoring on a single URL."""
+    base = URLAnalyzer(config=config).analyze(raw_url, include_risk_scoring=include_risk_scoring)
+    if not include_risk_scoring:
+        return base
+    return _apply_conservative_url_scoring(base)

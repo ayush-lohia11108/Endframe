@@ -89,10 +89,26 @@ class UrlAnalysisResponse(BaseModel):
     features: UrlFeatures
     risk_score: float | None = Field(
         default=None,
-        description="Reserved for future risk engine; always null in this milestone.",
+        description="Conservative deterministic risk score (0-100), or null when inconclusive.",
     )
-    risk_level: Literal["inconclusive"] = "inconclusive"
-    classification: Literal["inconclusive"] = "inconclusive"
+    risk_level: Literal["low", "medium", "high", "critical", "inconclusive"] = "inconclusive"
+    classification: Literal["safe", "suspicious", "malicious", "inconclusive"] = "inconclusive"
+    confidence_score: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Numeric confidence score (0.0-1.0) separated from risk_score.",
+    )
+    confidence_level: Literal["low", "medium", "high"] | None = Field(
+        default=None,
+        description="Categorical confidence level separated from risk_level.",
+    )
+    model_probability: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Raw offline URL ML phishing probability (supporting indicator only).",
+    )
     evidence: list[EvidenceItem]
     recommendations: list[str]
     limitations: list[str]

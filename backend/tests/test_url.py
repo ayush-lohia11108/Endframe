@@ -29,9 +29,10 @@ def test_analyze_valid_https_url():
     assert body["scan_type"] == "url"
     assert body["normalized_url"] == "https://login.portal.example.co.uk/auth?next=home"
     assert body["hostname"] == "login.portal.example.co.uk"
-    assert body["risk_score"] is None
-    assert body["risk_level"] == "inconclusive"
-    assert body["classification"] == "inconclusive"
+    assert body["risk_score"] is not None
+    assert body["risk_level"] in {"low", "medium", "high", "critical"}
+    assert body["classification"] in {"safe", "suspicious", "malicious"}
+    assert body["confidence_score"] is not None
 
     features = body["features"]
     assert features["scheme"] == "https"
@@ -60,8 +61,8 @@ def test_analyze_url_without_explicit_scheme():
     assert body["hostname"] == "example.com"
     assert body["features"]["scheme"] == "https"
     assert body["features"]["explicit_scheme"] is False
-    assert body["risk_score"] is None
-    assert body["classification"] == "inconclusive"
+    assert body["risk_score"] is not None
+    assert body["classification"] in {"safe", "suspicious", "malicious"}
 
 
 @pytest.mark.parametrize(
@@ -126,8 +127,8 @@ def test_ip_host_detection_ipv4_and_ipv6():
     assert ipv4_body["features"]["is_ip"] is True
     assert ipv4_body["features"]["ip_version"] == 4
     assert ipv4_body["features"]["port"] == 8080
-    assert ipv4_body["risk_score"] is None
-    assert ipv4_body["classification"] == "inconclusive"
+    assert ipv4_body["risk_score"] is not None and ipv4_body["risk_score"] >= 30
+    assert ipv4_body["classification"] in {"suspicious", "malicious"}
     assert any(item["type"] == "ip_hostname" for item in ipv4_body["evidence"])
 
     ipv6_resp = client.post(
@@ -190,8 +191,8 @@ def test_suspicious_tld_indicator_and_configurability(monkeypatch: pytest.Monkey
     body = response.json()
     assert body["features"]["tld"] == "xyz"
     assert body["features"]["has_suspicious_tld"] is True
-    assert body["risk_score"] is None
-    assert body["classification"] == "inconclusive"
+    assert body["risk_score"] is not None
+    assert body["classification"] in {"suspicious", "malicious", "safe"}
     assert any(item["type"] == "suspicious_tld" for item in body["evidence"])
 
     custom_result = analyze_url(
@@ -221,8 +222,8 @@ def test_shannon_entropy_calculation_and_signal():
     body = response.json()
     assert body["features"]["hostname_entropy"] > 3.8
     assert body["features"]["url_entropy"] > 4.3
-    assert body["risk_score"] is None
-    assert body["classification"] == "inconclusive"
+    assert body["risk_score"] is not None
+    assert body["classification"] in {"suspicious", "malicious"}
     assert any(item["type"] == "high_entropy" for item in body["evidence"])
 
 
@@ -272,7 +273,7 @@ def test_evidence_items_have_required_fields_and_unique_ids():
             "severity",
             "source",
         }
-        assert item["source"] == "url_static_analyzer"
+        assert item["source"] in {"url_static_analyzer", "brand_analyzer", "url_ml_scorer"}
 
 
 def test_no_outbound_network_requests_during_analysis(monkeypatch: pytest.MonkeyPatch):
@@ -288,8 +289,8 @@ def test_no_outbound_network_requests_during_analysis(monkeypatch: pytest.Monkey
 
     result = analyze_url("https://xn--80ak6aa92e.xyz/login?token=123")
     assert result.hostname == "xn--80ak6aa92e.xyz"
-    assert result.risk_score is None
-    assert result.classification == "inconclusive"
+    assert result.risk_score is not None and result.risk_score >= 65
+    assert result.classification == "malicious"
 
 
 def test_swagger_and_openapi_registration():
@@ -298,6 +299,79 @@ def test_swagger_and_openapi_registration():
     paths = openapi_resp.json()["paths"]
     assert "/api/health" in paths and "get" in paths["/api/health"]
     assert "/api/analyze/url" in paths and "post" in paths["/api/analyze/url"]
+
+
+def test_analyze_legitimate_youtube_url() -> None:
+    response = client.post("/api/analyze/url", json={"url": "https://www.youtube.com/"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["risk_score"] is not None and body["risk_score"] < 20
+    assert body["risk_level"] == "low"
+    assert body["classification"] == "safe"
+    assert body["confidence_score"] is not None
+    assert body["model_probability"] is not None
+
+
+def test_analyze_suspicious_lookalike_url() -> None:
+    response = client.post(
+        "/api/analyze/url", json={"url": "https://sbi-yono-kyc-update.xyz/login"}
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["risk_score"] is not None and body["risk_score"] >= 65
+    assert body["risk_level"] in {"high", "critical"}
+    assert body["classification"] == "malicious"
+    assert body["confidence_score"] is not None
+    assert body["model_probability"] is not None
+
+
+def test_analyze_url_missing_ml_model_returns_inconclusive(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.services.url_ml_scorer import UrlMlPrediction
+
+    monkeypatch.setattr(
+        "app.services.url_ml_scorer.score_url_ml",
+        lambda url, **kw: UrlMlPrediction(
+            available=False,
+            model_name=None,
+            model_version=None,
+            selected_algorithm=None,
+            prediction=None,
+            phishing_probability=None,
+            error="URL model artifact not found",
+        ),
+    )
+    response = client.post("/api/analyze/url", json={"url": "https://www.youtube.com/"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["risk_score"] is None
+    assert body["risk_level"] == "inconclusive"
+    assert body["classification"] == "inconclusive"
+    assert any("unavailable" in lim.lower() for lim in body["limitations"])
+
+
+def test_no_static_indicators_with_ambiguous_ml_never_classified_safe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.url_ml_scorer import UrlMlPrediction
+
+    monkeypatch.setattr(
+        "app.services.url_ml_scorer.score_url_ml",
+        lambda url, **kw: UrlMlPrediction(
+            available=True,
+            model_name="url_static_classifier",
+            model_version="url-classifier-v2",
+            selected_algorithm="random_forest",
+            prediction="phishing",
+            phishing_probability=0.50,
+            error=None,
+        ),
+    )
+    response = client.post("/api/analyze/url", json={"url": "https://www.youtube.com/"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["risk_score"] is None
+    assert body["risk_level"] == "inconclusive"
+    assert body["classification"] == "inconclusive"
 
     docs_resp = client.get("/docs")
     assert docs_resp.status_code == 200

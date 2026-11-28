@@ -18,7 +18,7 @@ def test_safe_urls_produce_no_suspicious_evidence() -> None:
     assert safe_google.features.subdomains == ["www"]
     assert safe_google.evidence == []
 
-    safe_uk = analyze_url("https://portal.example.co.uk/auth?next=home")
+    safe_uk = analyze_url("https://portal.example.co.uk/auth?next=home", include_risk_scoring=False)
     assert safe_uk.features.registered_domain == "example.co.uk"
     assert safe_uk.features.effective_tld == "co.uk"
     assert safe_uk.features.subdomains == ["portal"]

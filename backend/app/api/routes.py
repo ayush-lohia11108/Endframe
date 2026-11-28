@@ -88,9 +88,8 @@ def _run_message_analysis(message: str) -> dict[str, Any]:
     response_model=UrlAnalysisResponse,
     summary="Analyze a URL statically",
     description=(
-        "Performs purely offline lexical, structural, and heuristic analysis on an "
-        "HTTP or HTTPS URL without making outbound network requests. Returns "
-        "inconclusive risk metadata for this milestone."
+        "Performs purely offline lexical, structural, brand, and ML-assisted analysis on an "
+        "HTTP or HTTPS URL without making outbound network requests."
     ),
 )
 async def analyze_url_endpoint(payload: UrlAnalyzeRequest) -> UrlAnalysisResponse:
@@ -191,7 +190,7 @@ async def investigate_endpoint(
 
     if payload.url is not None:
         try:
-            url_analysis = analyze_url(payload.url)
+            url_analysis = analyze_url(payload.url, include_risk_scoring=False)
         except UrlValidationError as exc:
             raise HTTPException(
                 status_code=422,
@@ -248,7 +247,7 @@ async def investigate_endpoint(
             embedded = (message_analysis.get("features") or {}).get("embedded_urls") or []
             if embedded:
                 try:
-                    url_analysis = analyze_url(embedded[0])
+                    url_analysis = analyze_url(embedded[0], include_risk_scoring=False)
                 except UrlValidationError:
                     url_analysis = None
 
@@ -268,7 +267,7 @@ async def investigate_endpoint(
         all_evidence.append(qr_ev)
         if qr_is_url and url_analysis is None:
             try:
-                url_analysis = analyze_url(payload.qr_payload)
+                url_analysis = analyze_url(payload.qr_payload, include_risk_scoring=False)
             except UrlValidationError:
                 pass
 
@@ -291,7 +290,7 @@ async def investigate_endpoint(
         all_evidence.extend(ocr_items)
         if url_analysis is None and ocr_feats.embedded_urls:
             try:
-                url_analysis = analyze_url(ocr_feats.embedded_urls[0])
+                url_analysis = analyze_url(ocr_feats.embedded_urls[0], include_risk_scoring=False)
             except UrlValidationError:
                 pass
 
