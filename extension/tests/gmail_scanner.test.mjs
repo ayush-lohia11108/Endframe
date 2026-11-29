@@ -147,6 +147,7 @@ test("handleScanClick prevents duplicate in-flight scans and handles backend una
   globalThis.document = root;
   globalThis.chrome = {
     runtime: {
+      id: "test-extension-id",
       sendMessage: async () => {
         sendCount += 1;
         return { ok: false, error: "Backend offline" };
@@ -163,4 +164,16 @@ test("handleScanClick prevents duplicate in-flight scans and handles backend una
   assert.equal(sendCount, 1);
   assert.equal(panel.hidden, false);
   assert.match(panel.children[0].textContent, /Backend offline/);
+});
+
+test("handleScanClick handles invalidated extension context safely", async () => {
+  const { root } = makeFakeDocument({ body: "Hello team" });
+  globalThis.document = root;
+  globalThis.chrome = { runtime: {} };
+
+  const btn = makeElement("button");
+  const panel = makeElement("div");
+  await gmailScanner.handleScanClick(btn, panel, root);
+  assert.equal(panel.hidden, false);
+  assert.match(panel.children[0].textContent, /refresh this Gmail tab/i);
 });

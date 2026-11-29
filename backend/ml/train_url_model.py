@@ -13,6 +13,8 @@ import argparse
 import hashlib
 import json
 import logging
+import os
+import platform
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,6 +22,7 @@ from typing import Any
 
 import joblib
 import pandas as pd
+import sklearn
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import train_test_split
@@ -200,12 +203,25 @@ def log_url_model_metadata(result: UrlTrainingResult, session: Session | None = 
             session.close()
 
 
+def _extract_positive_probs(estimator: Any, X: list[list[float]], name: str) -> list[float]:
+    if not hasattr(estimator, "predict_proba"):
+        preds = estimator.predict(X)
+        return [1.0 if str(p) in {"phishing", "1"} else 0.0 for p in preds]
+    probs = estimator.predict_proba(X)
+    if name == "xgboost":
+        return [float(p[1]) for p in probs]
+    classes = [str(c) for c in getattr(estimator, "classes_", URL_LABELS)]
+    phish_idx = classes.index("phishing") if "phishing" in classes else 1
+    return [float(p[phish_idx]) for p in probs]
+
+
 def train_url_model(
     *,
     corpus: tuple[tuple[str, str], ...] | None = None,
     processed_dir: Path = PROCESSED_DATA_DIR,
     artifact_path: Path | str = DEFAULT_ARTIFACT_PATH,
     report_path: Path | str | None = DEFAULT_REPORT_PATH,
+    decision_threshold: float | None = None,
     random_state: int = 42,
     session: Session | None = None,
     log_to_db: bool = True,
@@ -256,21 +272,28 @@ def train_url_model(
     except ImportError:
         pass
 
+    effective_threshold = (
+        float(decision_threshold)
+        if decision_threshold is not None
+        else (0.55 if data_source == "processed_parquet" else 0.50)
+    )
+
     val_comparison: dict[str, dict[str, Any]] = {}
     fitted_models: dict[str, Any] = {}
     for name, estimator in candidates.items():
         if name == "xgboost":
             y_tr_bin = [1 if y == "phishing" else 0 for y in y_tr]
             estimator.fit(X_train, y_tr_bin)
-            raw_pred = estimator.predict(X_val)
-            y_val_pred = ["phishing" if int(p) == 1 else "legitimate" for p in raw_pred]
         else:
             estimator.fit(X_train, y_tr)
-            y_val_pred = estimator.predict(X_val).tolist()
 
+        val_probs = _extract_positive_probs(estimator, X_val, name)
+        y_val_pred = [
+            "phishing" if p >= effective_threshold else "legitimate" for p in val_probs
+        ]
         fitted_models[name] = estimator
         val_comparison[name] = compute_classification_metrics(
-            y_va, y_val_pred, labels=URL_LABELS, positive_label="phishing"
+            y_va, y_val_pred, labels=URL_LABELS, positive_label="phishing", y_prob=val_probs
         )
 
     best_name = max(
@@ -284,33 +307,38 @@ def train_url_model(
     best_model = fitted_models[best_name]
 
     # Single held-out test evaluation (never used for selection or tuning)
-    if best_name == "xgboost":
-        raw_test_pred = best_model.predict(X_test)
-        y_test_pred = ["phishing" if int(p) == 1 else "legitimate" for p in raw_test_pred]
-    else:
-        y_test_pred = best_model.predict(X_test).tolist()
+    test_probs = _extract_positive_probs(best_model, X_test, best_name)
+    y_test_pred = [
+        "phishing" if p >= effective_threshold else "legitimate" for p in test_probs
+    ]
 
     test_metrics = compute_classification_metrics(
-        y_te, y_test_pred, labels=URL_LABELS, positive_label="phishing"
+        y_te, y_test_pred, labels=URL_LABELS, positive_label="phishing", y_prob=test_probs
     )
 
     out_path = Path(artifact_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(".joblib.tmp")
     joblib.dump(
         {
             "pipeline": best_model,
             "model_name": MODEL_NAME,
             "model_version": MODEL_VERSION,
             "selected_algorithm": best_name,
+            "decision_threshold": effective_threshold,
             "feature_names": URL_FEATURE_NAMES,
             "labels": URL_LABELS,
             "data_source": data_source,
+            "random_state": random_state,
+            "python_version": platform.python_version(),
+            "sklearn_version": sklearn.__version__,
             "validation_comparison": val_comparison,
             "test_metrics": test_metrics,
             "trained_at": datetime.now(UTC).isoformat(),
         },
-        out_path,
+        tmp_path,
     )
+    os.replace(tmp_path, out_path)
     artifact_hash = _sha256_file(out_path)
 
     if report_path is not None:
@@ -323,6 +351,10 @@ def train_url_model(
                     "model_name": MODEL_NAME,
                     "model_version": MODEL_VERSION,
                     "data_source": data_source,
+                    "random_state": random_state,
+                    "python_version": platform.python_version(),
+                    "sklearn_version": sklearn.__version__,
+                    "decision_threshold": effective_threshold,
                     "selection_criterion": "validation_f1 (tie-break: lowest validation_fpr, highest validation_accuracy)",
                     "selected_algorithm": best_name,
                     "split_sizes": {
@@ -371,6 +403,7 @@ def main() -> None:
     parser.add_argument("--artifact-path", type=Path, default=DEFAULT_ARTIFACT_PATH)
     parser.add_argument("--report-path", type=Path, default=DEFAULT_REPORT_PATH)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--threshold", type=float, default=None)
     parser.add_argument("--no-db", action="store_true")
     args = parser.parse_args()
 
@@ -378,6 +411,7 @@ def main() -> None:
         processed_dir=args.processed_dir,
         artifact_path=args.artifact_path,
         report_path=args.report_path,
+        decision_threshold=args.threshold,
         random_state=args.seed,
         log_to_db=not args.no_db,
     )

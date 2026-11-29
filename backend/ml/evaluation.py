@@ -7,10 +7,13 @@ from typing import Any
 import numpy as np
 from sklearn.metrics import (
     accuracy_score,
+    average_precision_score,
+    brier_score_loss,
     confusion_matrix,
     f1_score,
     precision_score,
     recall_score,
+    roc_auc_score,
 )
 
 
@@ -19,8 +22,9 @@ def compute_classification_metrics(
     y_pred: list[str] | np.ndarray,
     labels: list[str],
     positive_label: str = "phishing",
+    y_prob: list[float] | np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Compute accuracy, precision, recall, F1, FPR, confusion matrix, and per-class metrics."""
+    """Compute accuracy, precision, recall, F1, FPR, confusion matrix, and optional probability metrics."""
     cm = confusion_matrix(y_true, y_pred, labels=labels)
     total = int(cm.sum())
 
@@ -65,7 +69,7 @@ def compute_classification_metrics(
         )
 
     positive_fpr = per_class.get(positive_label, {}).get("false_positive_rate", 0.0)
-    return {
+    result: dict[str, Any] = {
         "labels": labels,
         "accuracy": round(float(accuracy_score(y_true, y_pred)), 4),
         "precision": round(summary_precision, 4),
@@ -76,3 +80,16 @@ def compute_classification_metrics(
         "per_class": per_class,
         "sample_count": total,
     }
+
+    if y_prob is not None and len(y_prob) == len(y_true) and len(y_true) > 0:
+        y_bin = np.array([1 if str(y) == positive_label else 0 for y in y_true], dtype=int)
+        probs_arr = np.asarray(y_prob, dtype=float)
+        if len(np.unique(y_bin)) == 2:
+            result["roc_auc"] = round(float(roc_auc_score(y_bin, probs_arr)), 4)
+            result["pr_auc"] = round(float(average_precision_score(y_bin, probs_arr)), 4)
+        else:
+            result["roc_auc"] = None
+            result["pr_auc"] = None
+        result["brier_score"] = round(float(brier_score_loss(y_bin, probs_arr)), 4)
+
+    return result

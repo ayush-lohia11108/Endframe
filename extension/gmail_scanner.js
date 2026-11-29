@@ -302,6 +302,13 @@
     panelEl.appendChild(footer);
   }
 
+  function isExtensionContextValid() {
+    return (
+      typeof chrome !== "undefined" &&
+      Boolean(chrome.runtime && chrome.runtime.id && typeof chrome.runtime.sendMessage === "function")
+    );
+  }
+
   async function handleScanClick(scanBtn, panelEl, docRoot) {
     if (activeScanInFlight) {
       return;
@@ -313,6 +320,19 @@
         panelEl,
         { ok: false, error: "Could not locate an open Gmail message to scan." },
         { sender: "Unknown", subject: "No subject" }
+      );
+      return;
+    }
+
+    if (!isExtensionContextValid()) {
+      renderResultPanel(
+        panelEl,
+        {
+          ok: false,
+          error:
+            "PhishGuard extension was reloaded or updated. Please refresh this Gmail tab (F5) and click Scan Email again."
+        },
+        emailData
       );
       return;
     }
@@ -343,16 +363,20 @@
           urls: emailData.urls,
         },
       });
+      if (chrome.runtime.lastError) {
+        throw new Error(chrome.runtime.lastError.message);
+      }
       renderResultPanel(panelEl, response, emailData);
     } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : "";
+      const friendlyMsg = /context invalidated/i.test(rawMsg)
+        ? "PhishGuard extension was reloaded or updated. Please refresh this Gmail tab (F5) and click Scan Email again."
+        : rawMsg || "Failed to communicate with PhishGuard extension background worker.";
       renderResultPanel(
         panelEl,
         {
           ok: false,
-          error:
-            err instanceof Error
-              ? err.message
-              : "Failed to communicate with PhishGuard extension background worker.",
+          error: friendlyMsg,
         },
         emailData
       );
@@ -431,10 +455,18 @@
       observerInstance.disconnect();
     }
     observerInstance = new MutationObserver(() => {
+      if (!isExtensionContextValid()) {
+        observerInstance.disconnect();
+        return;
+      }
       if (debounceTimer) {
         clearTimeout(debounceTimer);
       }
       debounceTimer = setTimeout(() => {
+        if (!isExtensionContextValid()) {
+          observerInstance.disconnect();
+          return;
+        }
         injectGmailScanControls(document);
       }, 250);
     });
@@ -442,6 +474,9 @@
 
     if (typeof window !== "undefined") {
       window.addEventListener("hashchange", () => {
+        if (!isExtensionContextValid()) {
+          return;
+        }
         setTimeout(() => injectGmailScanControls(document), 200);
       });
     }

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -78,6 +79,98 @@ def _normalize_evidence_list(evidence: Sequence[Any]) -> list[dict[str, Any]]:
     return normalized
 
 
+_PLAIN_INDICATOR_MAP: dict[str, tuple[str, str]] = {
+    "qr_url_payload": (
+        "QR Code Link",
+        "This QR code points to a web link (checked safely without opening it).",
+    ),
+    "high_entropy": (
+        "Random-Looking Web Address",
+        "The link contains random-looking letters or numbers, which can appear in tracking links or disguised scam links.",
+    ),
+    "url_ml_classifier": (
+        "Automated Pattern Check",
+        "Our automated scam-pattern detector flagged this link as potentially risky (used as a supporting clue only).",
+    ),
+    "ml_phishing_classifier": (
+        "Automated Message Check",
+        "Our automated scam-pattern detector flagged wording commonly seen in phishing messages.",
+    ),
+    "ip_address_url": (
+        "Numeric IP Address",
+        "This link uses a raw numeric IP address instead of a normal website name, which is unusual for legitimate services.",
+    ),
+    "suspicious_tld": (
+        "Uncommon Website Ending",
+        "This link uses a less common website ending that is frequently abused by scam sites.",
+    ),
+    "idn_punycode": (
+        "Lookalike Special Characters",
+        "This web address uses special encoded characters that can be used to mimic a trusted website.",
+    ),
+    "qr_dangerous_uri_scheme": (
+        "Dangerous Command Link",
+        "This QR code contains a special command link that could run code or access files on your device if opened.",
+    ),
+    "qr_upi_payment_uri": (
+        "Payment Request (UPI)",
+        "This QR code is a payment link. Always check the receiver's name and amount in your official payment app before paying.",
+    ),
+    "qr_wifi_config_payload": (
+        "Wi-Fi Network Login",
+        "This QR code contains Wi-Fi login details. Only connect to networks from places you trust.",
+    ),
+    "qr_non_url_payload": (
+        "Plain Text (Not a Website)",
+        "This QR code contains plain text rather than a website link.",
+    ),
+    "urgency_language": (
+        "Urgency & Time Pressure",
+        "The text uses urgent deadlines or pressure to rush you into acting before verifying.",
+    ),
+    "credential_request": (
+        "Password / OTP Request",
+        "The text asks for passwords, PINs, or one-time codes (OTPs), which legitimate organizations rarely request via unsolicited messages.",
+    ),
+    "financial_request": (
+        "Payment / Financial Request",
+        "The text requests money, wire transfers, gift cards, or payment action.",
+    ),
+}
+
+
+def _humanize_indicator(category: str, detail: str) -> tuple[str, str]:
+    """Translate technical analyzer categories/details into plain, everyday language."""
+    cat = category.strip().lower()
+    if cat in _PLAIN_INDICATOR_MAP:
+        return _PLAIN_INDICATOR_MAP[cat]
+
+    if cat == "suspicious_phrases":
+        quoted = re.findall(r"'([^']+)'", detail)
+        if quoted:
+            joined = ", ".join(f"\"{q}\"" for q in quoted[:5])
+            return (
+                "Suspicious Scam Clues in Text",
+                f"Detected red-flag phrases ({joined}), such as hidden recipients, attachment lures, off-platform personal email requests, or unsolicited job/pay offers.",
+            )
+        return (
+            "Suspicious Scam Clues in Text",
+            "The text contains phrasing commonly used in phishing or social-engineering scams.",
+        )
+
+    if "brand" in cat:
+        brand_match = re.search(r"'([A-Za-z0-9 &._-]+)'", detail)
+        brand_hint = f" ({brand_match.group(1)})" if brand_match else ""
+        return (
+            "Brand Name Mentioned",
+            f"The text or link references a known brand{brand_hint}. Scammers often use trusted brand names to look legitimate — verify through official channels.",
+        )
+
+    label = cat.replace("_", " ").title()
+    clean_detail = detail.strip().rstrip(".")
+    return label, f"{clean_detail}."
+
+
 def _rule_based_fallback(
     *,
     risk_score: int,
@@ -111,27 +204,55 @@ def _rule_based_fallback(
         f"{graph_nodes.get(e.get('source'), e.get('source'))} -> {graph_nodes.get(e.get('target'), e.get('target'))}"
         for e in graph_edges[:3]
     ]
-    stage_summary = f" Attack-chain stages: {'; '.join(stage_links)}." if stage_links else ""
+    stage_summary = (
+        f"\n\nAttack-chain path: {' | '.join(dict.fromkeys(stage_links))}."
+        if stage_links
+        else ""
+    )
 
     if not evidence_list:
-        headline = f"No static threat indicators detected ({risk_score}/100, {severity})"
+        headline = f"Low risk ({risk_score}/100) — No major red flags found"
         narrative = (
-            f"Deterministic risk assessment scored {risk_score}/100 ({severity}) with "
-            f"no suspicious static indicators observed.{stage_summary}"
+            f"No major warning signs were found in our static check (risk score {risk_score}/100). "
+            f"Still, always make sure you trust the source before clicking or sharing information.{stage_summary}"
         )
         actions = [
             "Continue standard verification hygiene before sharing credentials or payments."
         ]
     else:
-        cats = ", ".join(dict.fromkeys(ev["category"].replace("_", " ") for ev in evidence_list[:3]))
-        headline = f"{severity.title()} risk ({risk_score}/100): {cats}"
-        cited_text = "; ".join(
-            f"[{ev['id']}] {ev['category']}: {ev['detail']}" for ev in evidence_list[:5]
-        )
-        narrative = (
-            f"Deterministic risk score is {risk_score}/100 ({severity}). "
-            f"Observed indicators: {cited_text}.{stage_summary}"
-        )
+        if risk_score >= 65:
+            headline = f"High risk detected ({risk_score}/100) — Do not trust without verifying"
+            intro = (
+                f"This item triggered strong warning signs (risk score {risk_score}/100). "
+                "We recommend not opening it or entering any personal details until you verify it through an official website or app."
+            )
+        elif risk_score >= 30:
+            headline = f"Suspicious signs found ({risk_score}/100) — Double-check the source"
+            intro = (
+                f"This item showed some unusual signs (risk score {risk_score}/100). "
+                "Check where it came from before clicking or sharing any information."
+            )
+        else:
+            headline = f"Low risk ({risk_score}/100) — Minor notes only"
+            intro = (
+                f"No major warning signs were found (risk score {risk_score}/100), "
+                "though static checks cannot guarantee a link is completely safe."
+            )
+
+        seen_labels: set[str] = set()
+        bullet_lines: list[str] = []
+        for ev in evidence_list[:5]:
+            label, plain_text = _humanize_indicator(
+                str(ev.get("category") or ""),
+                str(ev.get("detail") or ""),
+            )
+            if label in seen_labels:
+                continue
+            seen_labels.add(label)
+            bullet_lines.append(f"• {label}: {plain_text}")
+
+        indicators_block = "\n".join(bullet_lines)
+        narrative = f"{intro}\n\nWhy this was flagged:\n{indicators_block}{stage_summary}"
         actions = [
             "Do not enter passwords, OTPs, or payment details on the submitted target.",
             "Verify the organization independently using an official bookmark or trusted app.",

@@ -13,15 +13,29 @@ const settingsMsg = document.getElementById("settings-msg");
 
 const scanPageBtn = document.getElementById("scan-page-btn");
 const investigateBtn = document.getElementById("investigate-btn");
+const scanPageImageBtn = document.getElementById("scan-page-image-btn");
+const imagePickerPanel = document.getElementById("image-picker-panel");
+const closeImagePickerBtn = document.getElementById("close-image-picker-btn");
+const imagePickerList = document.getElementById("image-picker-list");
+const scanSelectedImageBtn = document.getElementById("scan-selected-image-btn");
+
 const errorBanner = document.getElementById("error-banner");
+const scanningBanner = document.getElementById("scanning-banner");
+const scanningText = document.getElementById("scanning-text");
 const emptyState = document.getElementById("empty-state");
 const resultsContainer = document.getElementById("results-container");
 
+const targetLabelEl = document.getElementById("target-label");
 const targetUrlEl = document.getElementById("target-url");
 const domainMetaEl = document.getElementById("domain-meta");
 const classificationBadge = document.getElementById("classification-badge");
 const riskLevelVal = document.getElementById("risk-level-val");
 const riskScoreVal = document.getElementById("risk-score-val");
+
+const imageMetaPanel = document.getElementById("image-meta-panel");
+const imageOcrMeta = document.getElementById("image-ocr-meta");
+const extractedUrlsWrap = document.getElementById("extracted-urls-wrap");
+const extractedUrlsList = document.getElementById("extracted-urls-list");
 
 const investigationMeta = document.getElementById("investigation-meta");
 const confidenceLine = document.getElementById("confidence-line");
@@ -29,6 +43,8 @@ const intentLine = document.getElementById("intent-line");
 const explanationHeadline = document.getElementById("explanation-headline");
 const explanationNarrative = document.getElementById("explanation-narrative");
 const dashboardLink = document.getElementById("dashboard-link");
+const fullInvestigationLink = document.getElementById("full-investigation-link");
+const scanAnotherImageBtn = document.getElementById("scan-another-image-btn");
 
 const evidenceCountEl = document.getElementById("evidence-count");
 const evidenceListEl = document.getElementById("evidence-list");
@@ -36,6 +52,8 @@ const recommendationsListEl = document.getElementById("recommendations-list");
 const limitationsListEl = document.getElementById("limitations-list");
 
 let lastTargetUrl = null;
+let selectedPageImageUrl = null;
+let selectedPageTabId = null;
 
 async function getConfig() {
   const stored = await chrome.storage.sync.get({
@@ -61,6 +79,7 @@ function isSupportedHttpUrl(rawUrl) {
 }
 
 function showError(message) {
+  scanningBanner.classList.add("hidden");
   errorBanner.textContent = message;
   errorBanner.classList.remove("hidden");
 }
@@ -68,6 +87,16 @@ function showError(message) {
 function clearError() {
   errorBanner.textContent = "";
   errorBanner.classList.add("hidden");
+}
+
+function showScanning(text) {
+  clearError();
+  scanningText.textContent = text || "Scanning image with PhishGuard AI...";
+  scanningBanner.classList.remove("hidden");
+}
+
+function hideScanning() {
+  scanningBanner.classList.add("hidden");
 }
 
 function extractApiError(status, body) {
@@ -83,16 +112,23 @@ function extractApiError(status, body) {
   return `Backend error (HTTP ${status}).`;
 }
 
-function mapClassificationClass(classification) {
-  const val = String(classification || "inconclusive").toLowerCase();
-  if (val === "safe" || val === "low_risk_or_benign" || val === "benign") {
-    return "badge-safe";
+function mapClassificationClass(classification, severity) {
+  const cls = String(classification || "inconclusive").toLowerCase();
+  const sev = String(severity || "").toLowerCase();
+  if (cls === "inconclusive") {
+    return "badge-inconclusive";
   }
-  if (val === "suspicious") {
+  if (sev === "critical" || cls === "malicious") {
+    return "badge-malicious";
+  }
+  if (sev === "high" || cls === "likely_phishing") {
+    return "badge-high";
+  }
+  if (sev === "medium" || cls === "suspicious") {
     return "badge-suspicious";
   }
-  if (val === "malicious" || val === "likely_phishing") {
-    return "badge-malicious";
+  if (cls === "safe" || cls === "low_risk_or_benign" || cls === "benign" || sev === "low") {
+    return "badge-safe";
   }
   return "badge-inconclusive";
 }
@@ -122,7 +158,7 @@ function renderEvidenceItems(items) {
     li.className = "evidence-item";
     const p = document.createElement("p");
     p.className = "evidence-detail";
-    p.textContent = "No static risk indicators detected for this URL.";
+    p.textContent = "No static risk indicators detected.";
     li.appendChild(p);
     evidenceListEl.appendChild(li);
     return;
@@ -158,18 +194,23 @@ function renderEvidenceItems(items) {
 }
 
 function renderUrlAnalysis(data, urlDisplay) {
+  hideScanning();
   emptyState.classList.add("hidden");
   resultsContainer.classList.remove("hidden");
   investigationMeta.classList.add("hidden");
+  imageMetaPanel.classList.add("hidden");
+  fullInvestigationLink.classList.add("hidden");
+  scanAnotherImageBtn.classList.add("hidden");
 
   lastTargetUrl = data.normalized_url || urlDisplay;
+  targetLabelEl.textContent = "Target URL";
   targetUrlEl.textContent = lastTargetUrl;
   const regDomain = data.features?.registered_domain || data.hostname || "N/A";
   domainMetaEl.textContent = `Registered Domain: ${regDomain} | Source: /api/analyze/url`;
 
   const classification = data.classification || "inconclusive";
   classificationBadge.textContent = classification;
-  classificationBadge.className = `badge ${mapClassificationClass(classification)}`;
+  classificationBadge.className = `badge ${mapClassificationClass(classification, data.risk_level)}`;
 
   riskLevelVal.textContent = data.risk_level || "inconclusive";
   riskScoreVal.textContent =
@@ -183,18 +224,23 @@ function renderUrlAnalysis(data, urlDisplay) {
 }
 
 async function renderFullInvestigation(report, urlDisplay) {
+  hideScanning();
   emptyState.classList.add("hidden");
   resultsContainer.classList.remove("hidden");
   investigationMeta.classList.remove("hidden");
+  imageMetaPanel.classList.add("hidden");
+  fullInvestigationLink.classList.add("hidden");
+  scanAnotherImageBtn.classList.add("hidden");
 
   lastTargetUrl = urlDisplay;
+  targetLabelEl.textContent = "Target URL";
   targetUrlEl.textContent = urlDisplay;
   const brandNote = report.suspected_brand ? `Suspected Brand: ${report.suspected_brand}` : "No brand target flagged";
   domainMetaEl.textContent = `${brandNote} | Incident: ${report.incident_id}`;
 
   const classification = report.threat_classification || "inconclusive";
   classificationBadge.textContent = classification.replaceAll("_", " ");
-  classificationBadge.className = `badge ${mapClassificationClass(classification)}`;
+  classificationBadge.className = `badge ${mapClassificationClass(classification, report.severity)}`;
 
   riskLevelVal.textContent = report.severity || "low";
   riskScoreVal.textContent = `${report.risk_score} / 100`;
@@ -210,6 +256,87 @@ async function renderFullInvestigation(report, urlDisplay) {
     dashboardLink.classList.remove("hidden");
   } else {
     dashboardLink.classList.add("hidden");
+  }
+
+  renderEvidenceItems(report.evidence);
+  renderListItems(recommendationsListEl, report.recommended_actions, "No actions returned.");
+  renderListItems(limitationsListEl, report.limitations, "No limitations reported.");
+}
+
+async function renderImageScanResult(latestScan) {
+  if (latestScan.status === "scanning") {
+    emptyState.classList.add("hidden");
+    resultsContainer.classList.add("hidden");
+    showScanning(`Scanning image (${latestScan.imageUrl || "selected image"})...`);
+    return;
+  }
+  if (latestScan.error) {
+    showError(latestScan.error);
+    return;
+  }
+  const data = latestScan.result;
+  if (!data || !data.report) {
+    showError("Image scan did not return a valid PhishingDNA report.");
+    return;
+  }
+
+  hideScanning();
+  clearError();
+  emptyState.classList.add("hidden");
+  resultsContainer.classList.remove("hidden");
+  investigationMeta.classList.remove("hidden");
+  imageMetaPanel.classList.remove("hidden");
+  scanAnotherImageBtn.classList.remove("hidden");
+
+  const report = data.report;
+  lastTargetUrl = data.extracted_urls?.[0] || null;
+  targetLabelEl.textContent = "Scanned Web Image";
+  targetUrlEl.textContent = latestScan.imageUrl || "Web image";
+  const brandNote = report.suspected_brand
+    ? `Suspected Brand: ${report.suspected_brand}`
+    : "No brand target flagged";
+  domainMetaEl.textContent = `${brandNote} | Format: ${String(data.image_format || "").toUpperCase()} | Incident: ${report.incident_id}`;
+
+  const classification = report.threat_classification || "inconclusive";
+  classificationBadge.textContent = classification.replaceAll("_", " ");
+  classificationBadge.className = `badge ${mapClassificationClass(classification, report.severity)}`;
+
+  const isInconclusive = classification === "inconclusive";
+  riskLevelVal.textContent = isInconclusive ? "inconclusive" : report.severity || "low";
+  riskScoreVal.textContent = isInconclusive
+    ? `Inconclusive (${report.risk_score}/100)`
+    : `${report.risk_score} / 100`;
+
+  const ocrNote =
+    data.ocr_status === "unavailable"
+      ? "OCR: unavailable (text could not be inspected)"
+      : "OCR: available";
+  imageOcrMeta.textContent = `${ocrNote} | pHash: ${data.phash_hex || "N/A"}`;
+
+  if (Array.isArray(data.extracted_urls) && data.extracted_urls.length > 0) {
+    extractedUrlsWrap.classList.remove("hidden");
+    renderListItems(extractedUrlsList, data.extracted_urls, "");
+  } else {
+    extractedUrlsWrap.classList.add("hidden");
+  }
+
+  confidenceLine.textContent = `Confidence: ${report.confidence_level} (${Number(report.confidence_score).toFixed(2)}) | External: ${report.external_reputation_status}`;
+  intentLine.textContent = `Hypothesis (${report.attacker_intent?.label || "hypothesis_not_proof"}): ${report.attacker_intent?.primary_objective || "undetermined"}`;
+  explanationHeadline.textContent = report.explanation?.headline || "";
+  explanationNarrative.textContent = report.explanation?.narrative || "";
+
+  const { frontendUrl } = await getConfig();
+  if (report.incident_id) {
+    dashboardLink.href = `${frontendUrl}/incidents/${encodeURIComponent(report.incident_id)}`;
+    dashboardLink.classList.remove("hidden");
+    const firstUrl = data.extracted_urls?.[0];
+    fullInvestigationLink.href = firstUrl
+      ? `${frontendUrl}/?url=${encodeURIComponent(firstUrl)}`
+      : `${frontendUrl}/incidents/${encodeURIComponent(report.incident_id)}`;
+    fullInvestigationLink.classList.remove("hidden");
+  } else {
+    dashboardLink.classList.add("hidden");
+    fullInvestigationLink.classList.add("hidden");
   }
 
   renderEvidenceItems(report.evidence);
@@ -241,9 +368,14 @@ async function checkBackendHealth() {
   return false;
 }
 
-async function getActiveTabUrl() {
+async function getActiveTab() {
   const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-  return tabs[0]?.url || "";
+  return tabs[0] || null;
+}
+
+async function getActiveTabUrl() {
+  const tab = await getActiveTab();
+  return tab?.url || "";
 }
 
 async function runStaticUrlScan(targetUrl) {
@@ -326,6 +458,75 @@ async function runFullInvestigation(targetUrl) {
   }
 }
 
+async function openPageImagePicker() {
+  clearError();
+  selectedPageImageUrl = null;
+  scanSelectedImageBtn.disabled = true;
+  imagePickerList.textContent = "";
+
+  const tab = await getActiveTab();
+  if (!tab || !tab.id || !isSupportedHttpUrl(tab.url || "")) {
+    showError("Open an HTTP/HTTPS web page to pick an image from it.");
+    return;
+  }
+  if (!chrome.scripting?.executeScript) {
+    showError("Scripting API is unavailable. Right-click an image and choose 'Scan image with PhishGuard AI'.");
+    return;
+  }
+
+  selectedPageTabId = tab.id;
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: () => {
+        const imgs = Array.from(document.querySelectorAll("img"));
+        const seen = new Set();
+        const out = [];
+        for (const img of imgs) {
+          const src = img.currentSrc || img.src || "";
+          if (!src || seen.has(src)) continue;
+          const rect = img.getBoundingClientRect();
+          if (rect.width < 24 || rect.height < 24) continue;
+          seen.add(src);
+          out.push(src);
+          if (out.length >= 12) break;
+        }
+        return out;
+      }
+    });
+    const urls = results?.[0]?.result || [];
+    if (urls.length === 0) {
+      showError("No visible images found on the current page. You can still right-click any image directly.");
+      return;
+    }
+
+    for (const src of urls) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "image-thumb-btn";
+      btn.title = src.startsWith("data:") ? "Embedded image" : src;
+
+      const thumb = document.createElement("img");
+      thumb.src = src;
+      thumb.alt = "Page image thumbnail";
+      btn.appendChild(thumb);
+
+      btn.addEventListener("click", () => {
+        for (const el of imagePickerList.querySelectorAll(".image-thumb-btn")) {
+          el.classList.remove("selected");
+        }
+        btn.classList.add("selected");
+        selectedPageImageUrl = src;
+        scanSelectedImageBtn.disabled = false;
+      });
+      imagePickerList.appendChild(btn);
+    }
+    imagePickerPanel.classList.remove("hidden");
+  } catch (err) {
+    showError(err instanceof Error ? err.message : "Unable to list images on this page.");
+  }
+}
+
 settingsToggle.addEventListener("click", () => {
   settingsPanel.classList.toggle("hidden");
 });
@@ -368,6 +569,46 @@ investigateBtn.addEventListener("click", async () => {
   await runFullInvestigation(target);
 });
 
+scanPageImageBtn.addEventListener("click", () => {
+  void openPageImagePicker();
+});
+
+closeImagePickerBtn.addEventListener("click", () => {
+  imagePickerPanel.classList.add("hidden");
+});
+
+scanAnotherImageBtn.addEventListener("click", () => {
+  void openPageImagePicker();
+});
+
+scanSelectedImageBtn.addEventListener("click", async () => {
+  if (!selectedPageImageUrl) return;
+  const targetUrl = selectedPageImageUrl;
+  imagePickerPanel.classList.add("hidden");
+  showScanning("Scanning selected image...");
+  try {
+    const resp = await chrome.runtime.sendMessage({
+      type: "PG_SCAN_IMAGE_URL",
+      payload: { srcUrl: targetUrl, tabId: selectedPageTabId }
+    });
+    if (resp && resp.latestScan) {
+      await renderImageScanResult(resp.latestScan);
+    } else if (resp && resp.error) {
+      showError(resp.error);
+    }
+  } catch (err) {
+    showError(err instanceof Error ? err.message : "Failed to scan selected image.");
+  }
+});
+
+if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage) {
+  chrome.runtime.onMessage.addListener((message) => {
+    if (message && message.type === "PG_IMAGE_SCAN_UPDATED" && message.latestScan) {
+      void renderImageScanResult(message.latestScan);
+    }
+  });
+}
+
 document.addEventListener("DOMContentLoaded", async () => {
   const cfg = await getConfig();
   backendUrlInput.value = cfg.backendUrl;
@@ -377,7 +618,9 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   const { latestScan } = await chrome.storage.local.get("latestScan");
   if (latestScan) {
-    if (latestScan.error) {
+    if (latestScan.mode === "image_scan") {
+      await renderImageScanResult(latestScan);
+    } else if (latestScan.error) {
       showError(latestScan.error);
     } else if (latestScan.result) {
       if (latestScan.mode === "full_investigation") {

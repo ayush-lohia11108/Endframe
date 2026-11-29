@@ -51,17 +51,37 @@
       <button id="investigate-btn" class="btn btn-outline">Open Full Investigation</button>
     </section>
 
+    <section class="secondary-actions">
+      <button id="scan-page-image-btn" class="btn btn-secondary btn-full">Scan Image on Current Page</button>
+    </section>
+
+    <section id="image-picker-panel" class="card hidden">
+      <div class="picker-header">
+        <h2 class="section-title">Select Image to Scan</h2>
+        <button id="close-image-picker-btn" class="text-btn" type="button">Close</button>
+      </div>
+      <p class="muted-msg">Only the image you select and click Scan on will be sent to PhishGuard AI.</p>
+      <div id="image-picker-list" class="image-picker-grid"></div>
+      <div class="picker-actions">
+        <button id="scan-selected-image-btn" class="btn btn-primary" disabled>Scan Selected Image</button>
+      </div>
+    </section>
+
     <div id="error-banner" class="error-banner hidden" role="alert"></div>
 
+    <section id="scanning-banner" class="card scanning-banner hidden">
+      <p id="scanning-text">Scanning image with PhishGuard AI...</p>
+    </section>
+
     <section id="empty-state" class="card empty-state">
-      <p>Click <strong>Scan Current Page</strong> to inspect the active tab URL statically, or right-click any link and choose <em>Check link with PhishGuard AI</em>.</p>
+      <p>Click <strong>Scan Current Page</strong> to inspect the active tab URL, <strong>Scan Image on Current Page</strong> to pick an image, or right-click any link/image and choose <em>PhishGuard AI</em>.</p>
     </section>
 
     <main id="results-container" class="results hidden">
       <section class="card summary-card">
         <div class="summary-top">
           <div>
-            <span class="meta-label">Target URL</span>
+            <span id="target-label" class="meta-label">Target URL</span>
             <p id="target-url" class="target-url"></p>
             <p id="domain-meta" class="domain-meta"></p>
           </div>
@@ -79,14 +99,30 @@
           </div>
         </div>
 
+        <div id="image-meta-panel" class="image-meta-panel hidden">
+          <p id="image-ocr-meta" class="meta-line"></p>
+          <div id="extracted-urls-wrap" class="extracted-urls-wrap hidden">
+            <span class="meta-label">Extracted URLs</span>
+            <ul id="extracted-urls-list" class="bullet-list"></ul>
+          </div>
+        </div>
+
         <div id="investigation-meta" class="investigation-meta hidden">
           <p id="confidence-line" class="meta-line"></p>
           <p id="intent-line" class="meta-line"></p>
           <p id="explanation-headline" class="explanation-headline"></p>
           <p id="explanation-narrative" class="explanation-narrative"></p>
-          <a id="dashboard-link" href="#" class="dashboard-link hidden" target="_blank" rel="noopener noreferrer">
-            View Incident in Dashboard &rarr;
-          </a>
+          <div class="result-links">
+            <a id="dashboard-link" href="#" class="dashboard-link hidden" target="_blank" rel="noopener noreferrer">
+              Open Incident Report &rarr;
+            </a>
+            <a id="full-investigation-link" href="#" class="dashboard-link hidden" target="_blank" rel="noopener noreferrer">
+              Open Full Investigation &rarr;
+            </a>
+            <button id="scan-another-image-btn" type="button" class="text-btn hidden">
+              Scan Another Image
+            </button>
+          </div>
         </div>
       </section>
 

@@ -111,7 +111,12 @@ export function App() {
         )}
         {activeTab === "message" && <MessageScannerPage />}
         {activeTab === "qr" && <QrScannerPage onOpenIncident={openIncident} />}
-        {activeTab === "screenshot" && <ScreenshotScannerPage onOpenIncident={openIncident} />}
+        {activeTab === "screenshot" && (
+          <ScreenshotScannerPage
+            onOpenIncident={openIncident}
+            onSendToInvestigate={(u) => handleNavigate("investigate", { url: u })}
+          />
+        )}
         {activeTab === "investigate" && (
           <InvestigatePage initialUrl={investigateUrl} onOpenIncident={openIncident} />
         )}

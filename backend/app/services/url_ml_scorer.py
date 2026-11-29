@@ -99,7 +99,8 @@ def score_url_ml(
             raw_pred = str(pipeline.predict(vec)[0])
             phish_prob = 1.0 if raw_pred in {"phishing", "1"} else 0.0
 
-        prediction = "phishing" if phish_prob >= 0.5 else "legitimate"
+        decision_threshold = float(artifact.get("decision_threshold", 0.50))
+        prediction = "phishing" if phish_prob >= decision_threshold else "legitimate"
         return UrlMlPrediction(
             available=True,
             model_name=model_name,

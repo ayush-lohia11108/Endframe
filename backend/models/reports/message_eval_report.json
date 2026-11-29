@@ -1,7 +1,10 @@
 {
-  "generated_at": "2026-11-28T17:48:21.464672+00:00",
+  "generated_at": "2026-11-29T00:26:20.557793+00:00",
   "model_name": "message_hybrid_classifier",
   "model_version": "message-hybrid-v2",
+  "random_state": 42,
+  "python_version": "3.13.14",
+  "sklearn_version": "1.9.1",
   "selection_criterion": "validation_phishing_f1 (tie-break: validation_macro_f1, lowest phishing_fpr)",
   "selected_algorithm": "logistic_regression",
   "split_sizes": {
@@ -70,7 +73,10 @@
           "support": 79
         }
       },
-      "sample_count": 870
+      "sample_count": 870,
+      "roc_auc": 0.9965,
+      "pr_auc": 0.9706,
+      "brier_score": 0.0137
     },
     "complement_nb": {
       "labels": [
@@ -123,7 +129,10 @@
           "support": 79
         }
       },
-      "sample_count": 870
+      "sample_count": 870,
+      "roc_auc": 0.9932,
+      "pr_auc": 0.9571,
+      "brier_score": 0.0183
     }
   },
   "test_evaluation": {
@@ -177,8 +186,11 @@
         "support": 79
       }
     },
-    "sample_count": 870
+    "sample_count": 870,
+    "roc_auc": 0.9903,
+    "pr_auc": 0.9601,
+    "brier_score": 0.0138
   },
   "artifact_path": "C:\\Users\\akhil\\Downloads\\Hackathon\\Endframe\\backend\\models\\artifacts\\message_classifier_v2.joblib",
-  "artifact_hash": "1a28081c8ad3665ab28a263a3e17c39cd6f929214ad36fa994368f617c77af68"
+  "artifact_hash": "b340ac9eeaa5b5aefa591f26e5cc1de68515caa041de1de00aa7d12c33d07a72"
 }

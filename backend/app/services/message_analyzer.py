@@ -7,6 +7,7 @@ computes risk scores or final phishing verdicts.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import threading
@@ -74,6 +75,11 @@ SUSPICIOUS_PHRASE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bconfirm\s+(?:your\s+)?(?:identity|account\s+details?)\b", re.IGNORECASE),
     re.compile(r"\bsecurity\s+alert\b", re.IGNORECASE),
     re.compile(r"\b(?:claim\s+your\s+(?:reward|prize|refund)|you\s+have\s+won)\b", re.IGNORECASE),
+    re.compile(r"\bundisclosed\s*recipients\b", re.IGNORECASE),
+    re.compile(r"\bnon-official\s+email(?:\s+address)?\b", re.IGNORECASE),
+    re.compile(r"\b(?:follow\s+the\s+steps\s+in\s+the\s+attached|(?:attached|enclosed)\s+(?:document|file|form|pdf))\b", re.IGNORECASE),
+    re.compile(r"\b(?:weekly|daily|monthly)\s+pay\s+of\s+[$₹€£S]?\d+(?:\.\d+)?\b", re.IGNORECASE),
+    re.compile(r"\b(?:part-time\s+job|work-from-home\s+position)\b", re.IGNORECASE),
 )
 
 
@@ -350,7 +356,10 @@ def analyze_message(
 
     try:
         model, model_version = _load_model(artifact_path)
-    except FileNotFoundError:
+    except (FileNotFoundError, OSError, ValueError, KeyError, TypeError, EOFError) as exc:
+        logging.getLogger(__name__).warning(
+            "Message ML fallback triggered (%s).", type(exc).__name__
+        )
         return {
             "model_prediction": "inconclusive",
             "model_confidence": 0.0,

@@ -40,18 +40,27 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
     setLoading(true);
     setError(null);
     setHealth("checking");
+
     try {
-      const [hRes, sumRes, histRes] = await Promise.all([
-        api.getHealth(),
+      const hRes = await api.getHealth();
+      const normalized = String(hRes.status || "").trim().toLowerCase();
+      setHealth(normalized === "healthy" || normalized === "ok" ? "online" : "offline");
+    } catch (err) {
+      setHealth("offline");
+      setError(err instanceof Error ? err.message : "Failed to reach backend health endpoint.");
+      setLoading(false);
+      return;
+    }
+
+    try {
+      const [sumRes, histRes] = await Promise.all([
         api.getDashboardSummary(),
         api.getHistory(8),
       ]);
-      setHealth(hRes.status === "ok" ? "online" : "offline");
       setSummary(sumRes);
       setHistory(histRes.items);
     } catch (err) {
-      setHealth("offline");
-      setError(err instanceof Error ? err.message : "Failed to load dashboard.");
+      setError(err instanceof Error ? err.message : "Failed to load dashboard summary.");
     } finally {
       setLoading(false);
     }

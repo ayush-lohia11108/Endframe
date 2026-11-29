@@ -125,7 +125,10 @@ async def analyze_message_endpoint(payload: MessageAnalyzeRequest) -> dict[str, 
     response_model=QrAnalysisResponse,
     summary="Decode and statically analyze a QR code image",
 )
-async def analyze_qr_endpoint(file: Annotated[UploadFile, File()]) -> QrAnalysisResponse:
+async def analyze_qr_endpoint(
+    file: Annotated[UploadFile, File()],
+    x_user_id: str | None = Header(default=None, alias="X-User-Id"),
+) -> QrAnalysisResponse:
     """Decode and statically inspect an uploaded PNG/JPG QR code image."""
     raw_bytes = await file.read(MAX_QR_IMAGE_BYTES + 1)
     if len(raw_bytes) > MAX_QR_IMAGE_BYTES:
@@ -134,11 +137,27 @@ async def analyze_qr_endpoint(file: Annotated[UploadFile, File()]) -> QrAnalysis
             detail=f"Uploaded image exceeds maximum allowed size of {MAX_QR_IMAGE_BYTES} bytes (5 MB).",
         )
     try:
-        return analyze_qr_bytes(raw_bytes)
+        result = analyze_qr_bytes(raw_bytes)
     except QrImageTooLargeError as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from exc
     except (QrImageValidationError, QrDecodeError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="Internal server error while analyzing QR image.",
+        ) from exc
+
+    get_scan_repository().save_investigation(
+        report=result.report,
+        user_id=x_user_id,
+        source_channel="qr_scanner",
+        raw_inputs={
+            "url": result.decoded_payload if result.payload_type == "url" else None,
+            "qr_payload": result.decoded_payload,
+        },
+    )
+    return result
 
 
 @router.post(
@@ -148,6 +167,7 @@ async def analyze_qr_endpoint(file: Annotated[UploadFile, File()]) -> QrAnalysis
 )
 async def analyze_screenshot_endpoint(
     file: Annotated[UploadFile, File()],
+    x_user_id: str | None = Header(default=None, alias="X-User-Id"),
 ) -> ScreenshotAnalysisResponse:
     """Validate and statically analyze an uploaded PNG/JPG screenshot."""
     raw_bytes = await file.read(MAX_SCREENSHOT_BYTES + 1)
@@ -157,11 +177,27 @@ async def analyze_screenshot_endpoint(
             detail=f"Uploaded screenshot exceeds maximum allowed size of {MAX_SCREENSHOT_BYTES} bytes (5 MB).",
         )
     try:
-        return analyze_screenshot_bytes(raw_bytes)
+        result = analyze_screenshot_bytes(raw_bytes)
     except ScreenshotTooLargeError as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from exc
     except ScreenshotValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="Internal server error while analyzing screenshot.",
+        ) from exc
+
+    get_scan_repository().save_investigation(
+        report=result.report,
+        user_id=x_user_id,
+        source_channel="screenshot_scanner",
+        raw_inputs={
+            "url": result.extracted_urls[0] if result.extracted_urls else None,
+            "ocr_text": result.ocr_excerpt,
+        },
+    )
+    return result
 
 
 @router.post(

@@ -30,6 +30,10 @@ def _get_allowed_origins() -> list[str]:
     defaults = [
         "http://localhost:5173",
         "http://127.0.0.1:5173",
+        "http://localhost:5174",
+        "http://127.0.0.1:5174",
+        "http://localhost:5175",
+        "http://127.0.0.1:5175",
     ]
     configured: list[str] = []
     for var in ("FRONTEND_ORIGIN", "CORS_ALLOW_ORIGINS"):

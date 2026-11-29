@@ -187,3 +187,77 @@ def test_ml_probability_kept_separate_from_risk_and_confidence() -> None:
     )
     assert assessment.risk_score <= MAX_ML_ONLY_RISK_SCORE
     assert assessment.confidence_score < 0.7
+
+
+def test_corrupted_artifacts_empty_inputs_and_feature_schema(tmp_path: Path) -> None:
+    import joblib
+
+    reset_url_model_cache()
+    reset_model_cache()
+
+    bad_url_art = tmp_path / "corrupt_url.joblib"
+    bad_url_art.write_bytes(b"not-a-valid-joblib-file")
+    bad_url_pred = score_url_ml("https://example.com", artifact_path=bad_url_art)
+    assert bad_url_pred.available is False
+    assert bad_url_pred.error is not None
+
+    bad_msg_art = tmp_path / "corrupt_msg.joblib"
+    bad_msg_art.write_bytes(b"not-a-valid-joblib-file")
+    bad_msg_res = analyze_message("Hello world", artifact_path=bad_msg_art)
+    assert bad_msg_res["model_available"] is False
+    assert bad_msg_res["model_prediction"] == "inconclusive"
+
+    # Empty input handling
+    empty_msg = analyze_message("", artifact_path=HYBRID_ARTIFACT_PATH)
+    assert empty_msg["features"]["embedded_urls"] == []
+    assert empty_msg["evidence"] == []
+
+    # Feature schema compatibility on saved artifact
+    url_payload = joblib.load(DEFAULT_URL_MODEL_PATH)
+    assert tuple(url_payload["feature_names"]) == URL_FEATURE_NAMES
+    assert "decision_threshold" in url_payload
+
+
+def test_train_all_models_missing_dataset_fails_cleanly(tmp_path: Path) -> None:
+    import pytest
+
+    from ml.train_all_models import validate_datasets_and_leakage
+
+    with pytest.raises(FileNotFoundError, match="Missing required processed dataset splits"):
+        validate_datasets_and_leakage(tmp_path)
+
+
+def test_deterministic_url_training_fixed_seed(tmp_path: Path) -> None:
+    from ml.train_url_model import train_url_model
+
+    corpus = (
+        ("https://example.com/home", "legitimate"),
+        ("https://docs.python.org/3/", "legitimate"),
+        ("https://github.com/features", "legitimate"),
+        ("https://wikipedia.org/wiki/Test", "legitimate"),
+        ("https://mit.edu/research", "legitimate"),
+        ("https://apache.org/licenses", "legitimate"),
+        ("http://192.168.1.10/login.php", "phishing"),
+        ("http://paypal-verify-login.xyz/auth", "phishing"),
+        ("http://sbi-kyc-update.tk/otp", "phishing"),
+        ("http://hdfc-secure-auth.icu/pin", "phishing"),
+        ("http://apple-unlock-id.top/signin", "phishing"),
+        ("http://amazon-prime-billing.cam/pay", "phishing"),
+    )
+    r1 = train_url_model(
+        corpus=corpus,
+        artifact_path=tmp_path / "m1.joblib",
+        report_path=None,
+        random_state=42,
+        log_to_db=False,
+    )
+    r2 = train_url_model(
+        corpus=corpus,
+        artifact_path=tmp_path / "m2.joblib",
+        report_path=None,
+        random_state=42,
+        log_to_db=False,
+    )
+    assert r1.accuracy == r2.accuracy
+    assert r1.f1 == r2.f1
+    assert r1.confusion_matrix == r2.confusion_matrix

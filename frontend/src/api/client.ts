@@ -58,7 +58,8 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  getHealth: (): Promise<HealthResponse> => requestJson<HealthResponse>("/api/health"),
+  getHealth: (): Promise<HealthResponse> =>
+    requestJson<HealthResponse>("/api/health", { cache: "no-store" }),
 
   getDashboardSummary: (): Promise<DashboardSummary> =>
     requestJson<DashboardSummary>("/api/dashboard/summary"),

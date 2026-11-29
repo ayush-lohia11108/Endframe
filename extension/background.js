@@ -1,8 +1,20 @@
 "use strict";
 
+if (typeof importScripts === "function") {
+  importScripts("image_scanner.js");
+}
+
+const ImageScanner =
+  typeof PhishGuardImageScanner !== "undefined"
+    ? PhishGuardImageScanner
+    : typeof require === "function"
+      ? require("./image_scanner.js")
+      : null;
+
 const DEFAULT_BACKEND_URL = "http://127.0.0.1:8000";
 const DEFAULT_FRONTEND_URL = "http://localhost:5173";
 const CONTEXT_MENU_ID = "phishguard-check-link";
+const IMAGE_CONTEXT_MENU_ID = "phishguard-scan-image";
 
 async function getConfig() {
   const stored = await chrome.storage.sync.get({
@@ -81,21 +93,93 @@ function updateBadgeFromAnalysis(data, hasError) {
   }
 }
 
-chrome.runtime.onInstalled.addListener(() => {
+function updateBadgeForImageScan(result, hasError, isScanning = false) {
+  if (isScanning) {
+    chrome.action.setBadgeText({ text: "..." });
+    chrome.action.setBadgeBackgroundColor({ color: "#0284c7" });
+    return;
+  }
+  if (hasError || !result?.report) {
+    chrome.action.setBadgeText({ text: "ERR" });
+    chrome.action.setBadgeBackgroundColor({ color: "#dc2626" });
+    return;
+  }
+  const cls = String(result.report.threat_classification || "").toLowerCase();
+  const sev = String(result.report.severity || "").toLowerCase();
+  if (cls === "inconclusive") {
+    chrome.action.setBadgeText({ text: "?" });
+    chrome.action.setBadgeBackgroundColor({ color: "#64748b" });
+  } else if (sev === "critical") {
+    chrome.action.setBadgeText({ text: "CRIT" });
+    chrome.action.setBadgeBackgroundColor({ color: "#dc2626" });
+  } else if (sev === "high") {
+    chrome.action.setBadgeText({ text: "HIGH" });
+    chrome.action.setBadgeBackgroundColor({ color: "#ea580c" });
+  } else if (sev === "medium" || cls === "suspicious") {
+    chrome.action.setBadgeText({ text: "WARN" });
+    chrome.action.setBadgeBackgroundColor({ color: "#d97706" });
+  } else {
+    chrome.action.setBadgeText({ text: "LOW" });
+    chrome.action.setBadgeBackgroundColor({ color: "#10b981" });
+  }
+}
+
+function sanitizeImageLabel(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return "";
+  if (rawUrl.startsWith("data:")) return "Embedded data: image";
+  if (rawUrl.startsWith("blob:")) return "Page blob: image";
+  try {
+    const parsed = new URL(rawUrl);
+    return `${parsed.hostname}${parsed.pathname}`.slice(0, 140);
+  } catch {
+    return rawUrl.slice(0, 140);
+  }
+}
+
+function notifyPopupScanUpdated(latestScan) {
+  if (typeof chrome?.runtime?.sendMessage !== "function") {
+    return;
+  }
+  try {
+    const maybePromise = chrome.runtime.sendMessage({
+      type: "PG_IMAGE_SCAN_UPDATED",
+      latestScan
+    });
+    if (maybePromise && typeof maybePromise.catch === "function") {
+      maybePromise.catch(() => {});
+    }
+  } catch {
+    // Popup is not open; chrome.storage.local holds the latestScan.
+  }
+}
+
+async function openExtensionPopupSafely() {
+  if (typeof chrome?.action?.openPopup === "function") {
+    try {
+      await chrome.action.openPopup();
+    } catch {
+      // Some Chrome versions disallow programmatic openPopup outside certain gestures;
+      // badge + stored latestScan remain ready when the user clicks the toolbar icon.
+    }
+  }
+}
+
+function registerContextMenus() {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
       id: CONTEXT_MENU_ID,
       title: "Check link with PhishGuard AI",
       contexts: ["link"]
     });
+    chrome.contextMenus.create({
+      id: IMAGE_CONTEXT_MENU_ID,
+      title: "Scan image with PhishGuard AI",
+      contexts: ["image"]
+    });
   });
-});
+}
 
-chrome.contextMenus.onClicked.addListener(async (info) => {
-  if (info.menuItemId !== CONTEXT_MENU_ID) {
-    return;
-  }
-
+async function handleLinkContextMenuClick(info) {
   const targetUrl = info.linkUrl || "";
   try {
     const result = await analyzeUrlWithBackend(targetUrl);
@@ -124,15 +208,122 @@ chrome.contextMenus.onClicked.addListener(async (info) => {
     updateBadgeFromAnalysis(null, true);
   }
 
-  if (typeof chrome.action.openPopup === "function") {
-    try {
-      await chrome.action.openPopup();
-    } catch {
-      // Some Chrome versions disallow programmatic openPopup outside certain gestures;
-      // badge + stored latestScan remain ready when the user clicks the toolbar icon.
+  await openExtensionPopupSafely();
+}
+
+async function handleImageScanRequest({
+  srcUrl,
+  tabId = null,
+  source = "context_menu",
+  fetchFn = fetch
+}) {
+  const imageDisplay = sanitizeImageLabel(srcUrl);
+  const scanningState = {
+    mode: "image_scan",
+    status: "scanning",
+    source,
+    imageUrl: imageDisplay,
+    result: null,
+    error: null,
+    timestamp: new Date().toISOString()
+  };
+
+  await chrome.storage.local.set({ latestScan: scanningState });
+  updateBadgeForImageScan(null, false, true);
+  notifyPopupScanUpdated(scanningState);
+
+  try {
+    if (!ImageScanner) {
+      throw new Error("Image scanner module failed to initialize.");
     }
+    const { backendUrl } = await getConfig();
+    const { bytes, format } = await ImageScanner.retrieveImageBytes({
+      srcUrl,
+      tabId,
+      fetchFn,
+      chromeApi: chrome
+    });
+    const result = await ImageScanner.uploadScreenshotToBackend({
+      bytes,
+      format,
+      backendUrl,
+      fetchFn
+    });
+
+    const completedState = {
+      mode: "image_scan",
+      status: "completed",
+      source,
+      imageUrl: imageDisplay,
+      result,
+      error: null,
+      timestamp: new Date().toISOString()
+    };
+    await chrome.storage.local.set({ latestScan: completedState });
+    updateBadgeForImageScan(result, false, false);
+    notifyPopupScanUpdated(completedState);
+    return { ok: true, latestScan: completedState };
+  } catch (err) {
+    const errorMessage =
+      err instanceof Error ? err.message : "Failed to scan image with PhishGuard AI.";
+    const failedState = {
+      mode: "image_scan",
+      status: "error",
+      source,
+      imageUrl: imageDisplay,
+      result: null,
+      error: errorMessage,
+      timestamp: new Date().toISOString()
+    };
+    await chrome.storage.local.set({ latestScan: failedState });
+    updateBadgeForImageScan(null, true, false);
+    notifyPopupScanUpdated(failedState);
+    return { ok: false, error: errorMessage, latestScan: failedState };
   }
-});
+}
+
+async function handleContextMenuClick(info, tab) {
+  if (info.menuItemId === CONTEXT_MENU_ID) {
+    await handleLinkContextMenuClick(info);
+    return;
+  }
+  if (info.menuItemId === IMAGE_CONTEXT_MENU_ID) {
+    const srcUrl = info.srcUrl || "";
+    const scanningState = {
+      mode: "image_scan",
+      status: "scanning",
+      source: "context_menu",
+      imageUrl: sanitizeImageLabel(srcUrl),
+      result: null,
+      error: null,
+      timestamp: new Date().toISOString()
+    };
+    await chrome.storage.local.set({ latestScan: scanningState });
+    updateBadgeForImageScan(null, false, true);
+    await openExtensionPopupSafely();
+    await handleImageScanRequest({
+      srcUrl,
+      tabId: tab?.id ?? null,
+      source: "context_menu"
+    });
+  }
+}
+
+if (typeof chrome !== "undefined" && chrome.runtime && chrome.contextMenus) {
+  chrome.runtime.onInstalled.addListener(() => {
+    registerContextMenus();
+  });
+
+  if (chrome.runtime.onStartup) {
+    chrome.runtime.onStartup.addListener(() => {
+      registerContextMenus();
+    });
+  }
+
+  chrome.contextMenus.onClicked.addListener((info, tab) => {
+    void handleContextMenuClick(info, tab);
+  });
+}
 
 async function fetchJsonWithTimeout(url, options, timeoutMs = 12000) {
   const controller = new AbortController();
@@ -245,17 +436,51 @@ async function handleGmailEmailScan(payload) {
   };
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  if (!message || message.type !== "PG_SCAN_EMAIL") {
-    return false;
-  }
-  handleGmailEmailScan(message.payload)
-    .then((res) => sendResponse(res))
-    .catch((err) =>
-      sendResponse({
-        ok: false,
-        error: err instanceof Error ? err.message : "Email scan failed."
+if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage) {
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (!message) {
+      return false;
+    }
+    if (message.type === "PG_SCAN_EMAIL") {
+      handleGmailEmailScan(message.payload)
+        .then((res) => sendResponse(res))
+        .catch((err) =>
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : "Email scan failed."
+          })
+        );
+      return true;
+    }
+    if (message.type === "PG_SCAN_IMAGE_URL") {
+      handleImageScanRequest({
+        srcUrl: message.payload?.srcUrl || "",
+        tabId: message.payload?.tabId ?? null,
+        source: "popup_picker"
       })
-    );
-  return true;
-});
+        .then((res) => sendResponse(res))
+        .catch((err) =>
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : "Image scan failed."
+          })
+        );
+      return true;
+    }
+    return false;
+  });
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {
+    CONTEXT_MENU_ID,
+    IMAGE_CONTEXT_MENU_ID,
+    registerContextMenus,
+    handleContextMenuClick,
+    handleLinkContextMenuClick,
+    handleImageScanRequest,
+    handleGmailEmailScan,
+    updateBadgeForImageScan,
+    sanitizeImageLabel
+  };
+}

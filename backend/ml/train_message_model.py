@@ -10,6 +10,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+import platform
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,6 +19,7 @@ from typing import Any
 
 import joblib
 import pandas as pd
+import sklearn
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
@@ -416,8 +419,11 @@ def train_message_pipeline(
     for name, pipe in candidates.items():
         pipe.fit(X_train, y_train)
         y_val_pred = pipe.predict(X_val).tolist()
+        classes = list(pipe.classes_)
+        phish_idx = classes.index("phishing")
+        val_probs = pipe.predict_proba(X_val)[:, phish_idx].tolist()
         val_comparison[name] = compute_classification_metrics(
-            y_val, y_val_pred, labels=MESSAGE_LABELS, positive_label="phishing"
+            y_val, y_val_pred, labels=MESSAGE_LABELS, positive_label="phishing", y_prob=val_probs
         )
 
     best_name = max(
@@ -431,12 +437,16 @@ def train_message_pipeline(
     best_model = candidates[best_name]
 
     y_test_pred = best_model.predict(X_test).tolist()
+    test_classes = list(best_model.classes_)
+    test_phish_idx = test_classes.index("phishing")
+    test_probs = best_model.predict_proba(X_test)[:, test_phish_idx].tolist()
     test_metrics = compute_classification_metrics(
-        y_test, y_test_pred, labels=MESSAGE_LABELS, positive_label="phishing"
+        y_test, y_test_pred, labels=MESSAGE_LABELS, positive_label="phishing", y_prob=test_probs
     )
 
     out_path = Path(artifact_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(".joblib.tmp")
     joblib.dump(
         {
             "pipeline": best_model,
@@ -445,12 +455,16 @@ def train_message_pipeline(
             "selected_algorithm": best_name,
             "labels": MESSAGE_LABELS,
             "explainable_features": list(EXPLAINABLE_FEATURE_NAMES),
+            "random_state": random_state,
+            "python_version": platform.python_version(),
+            "sklearn_version": sklearn.__version__,
             "validation_comparison": val_comparison,
             "test_metrics": test_metrics,
             "trained_at": datetime.now(UTC).isoformat(),
         },
-        out_path,
+        tmp_path,
     )
+    os.replace(tmp_path, out_path)
     artifact_hash = _sha256_file(out_path)
 
     if report_path is not None:
@@ -462,6 +476,9 @@ def train_message_pipeline(
                     "generated_at": datetime.now(UTC).isoformat(),
                     "model_name": HYBRID_MODEL_NAME,
                     "model_version": HYBRID_MODEL_VERSION,
+                    "random_state": random_state,
+                    "python_version": platform.python_version(),
+                    "sklearn_version": sklearn.__version__,
                     "selection_criterion": "validation_phishing_f1 (tie-break: validation_macro_f1, lowest phishing_fpr)",
                     "selected_algorithm": best_name,
                     "split_sizes": {

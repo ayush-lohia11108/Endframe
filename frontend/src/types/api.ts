@@ -1,5 +1,7 @@
 export interface HealthResponse {
   status: string;
+  service?: string;
+  version?: string;
 }
 
 export interface UrlEvidenceItem {
@@ -146,9 +148,22 @@ export interface PhishingDNAReport {
   external_reputation_status: string;
 }
 
+export type QrPayloadCategory =
+  | "http_url"
+  | "dangerous_uri"
+  | "upi_payment"
+  | "wifi_config"
+  | "vcard"
+  | "mailto"
+  | "telephone"
+  | "other_uri"
+  | "plain_text"
+  | "malformed_url";
+
 export interface QrAnalysisResponse {
   image_format: string;
   payload_type: "url" | "text";
+  payload_category?: QrPayloadCategory;
   decoded_payload: string;
   report: PhishingDNAReport;
 }
@@ -156,8 +171,23 @@ export interface QrAnalysisResponse {
 export interface ScreenshotAnalysisResponse {
   image_format: string;
   phash_hex: string;
-  ocr_status: string;
+  ocr_status: "available" | "unavailable" | string;
   extracted_urls: string[];
+  image_dimensions?: { width: number; height: number } | null;
+  ocr_excerpt?: string | null;
+  message_indicators?: {
+    urgency_detected: boolean;
+    credential_request_detected: boolean;
+    financial_request_detected: boolean;
+    suspicious_phrases: string[];
+  } | null;
+  phash_match?: {
+    matched: boolean;
+    brand: string | null;
+    distance: number | null;
+    threshold: number;
+    references_checked: number;
+  } | null;
   report: PhishingDNAReport;
 }
 

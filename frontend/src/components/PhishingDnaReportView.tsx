@@ -66,7 +66,7 @@ export function PhishingDnaReportView({
             <h3 className="text-lg font-semibold text-slate-100">
               {report.explanation.headline}
             </h3>
-            <p className="text-sm leading-relaxed text-slate-300">
+            <p className="text-sm leading-relaxed text-slate-300 whitespace-pre-line">
               {report.explanation.narrative}
             </p>
           </div>
